@@ -307,7 +307,7 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
          "do\n"
          "local scnt=16 if scnt>#code then scnt=#code end\n"
          "if scnt>0 then\n"
-         "local step=#code//scnt if step<1 then step=1 end\n"
+         "local step=math.floor(#code/scnt) if step<1 then step=1 end\n"
          "local pos=1+(bseed%step)\n"
          "for si=1,scnt do\n"
          "if pos>#code then pos=((pos-1)%#code)+1 end\n"
