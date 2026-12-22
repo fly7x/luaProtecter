@@ -13,6 +13,7 @@ add_executable(luaProtecter
     src/main.cpp
     src/compiler.cpp
     src/transformer.cpp
+    src/comments.cpp
     src/obfuscator.cpp
     src/bytecode.cpp
     src/virtualizer.cpp
@@ -44,3 +45,10 @@ endif()
 set_target_properties(luaProtecter PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
 )
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(comment_tests tests/comments.cpp src/comments.cpp)
+    target_include_directories(comment_tests PRIVATE src)
+    target_link_libraries(comment_tests PRIVATE Luau.Ast)
+    add_test(NAME luau_comments COMMAND comment_tests)
+endif()

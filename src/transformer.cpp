@@ -1,3 +1,4 @@
+#include "comments.hpp"
 #include "transformer.hpp"
 #include "compiler.hpp"
 #include "translator.hpp"
@@ -25,44 +26,6 @@ uint64_t Transformer::generateSeed() const {
     s ^= uint64_t(std::chrono::high_resolution_clock::now().time_since_epoch().count());
     if (!s) s = 0xA341316C9E3779B9ULL;
     return s;
-}
-
-std::string Transformer::removeComments(const std::string& source) const {
-    std::string out;
-    out.reserve(source.size());
-    bool inStr = false;
-    char quote = 0;
-    bool esc = false;
-    for (size_t i = 0; i < source.size(); ++i) {
-        char c = source[i];
-        if (inStr) {
-            out += c;
-            if (esc) esc = false;
-            else if (c == '\\') esc = true;
-            else if (c == quote) inStr = false;
-            continue;
-        }
-        if (c == '"' || c == '\'') {
-            inStr = true;
-            quote = c;
-            out += c;
-            continue;
-        }
-        if (c == '-' && i + 1 < source.size() && source[i + 1] == '-') {
-            if (i + 3 < source.size() && source[i + 2] == '[' && source[i + 3] == '[') {
-                i += 3;
-                while (i + 1 < source.size() && !(source[i] == ']' && source[i + 1] == ']'))
-                    ++i;
-                if (i + 1 < source.size()) ++i;
-                continue;
-            }
-            while (i < source.size() && source[i] != '\n') ++i;
-            if (i < source.size()) out += '\n';
-            continue;
-        }
-        out += c;
-    }
-    return out;
 }
 
 static std::string flyBanner(const char* modeLine) {

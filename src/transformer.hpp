@@ -29,6 +29,5 @@ public:
 private:
     uint64_t seed_;
     uint64_t generateSeed() const;
-    std::string removeComments(const std::string& source) const;
     std::string emitHybrid(const std::string& source, uint32_t seed) const;
 };
