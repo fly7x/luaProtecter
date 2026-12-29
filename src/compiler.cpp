@@ -13,7 +13,11 @@ Compiler::Result Compiler::compile(const std::string& source) const {
     }
 
     lua_CompileOptions options{};
-    options.optimizationLevel = 1;
+    // Inline eligible local functions before translating to VM instructions.
+    // The custom pool has no vector type, so keep vector.create as a call.
+    static const char* const disabledBuiltins[] = {"vector.create", nullptr};
+    options.disabledBuiltins = disabledBuiltins;
+    options.optimizationLevel = 2;
     options.debugLevel = 0;
     options.typeInfoLevel = 0;
     options.coverageLevel = 0;
@@ -31,7 +35,8 @@ Compiler::Result Compiler::compile(const std::string& source) const {
     bool looksLikeBytecode = version >= LBC_VERSION_MIN && version <= LBC_VERSION_MAX;
 
     if (!looksLikeBytecode) {
-        result.error.assign(compiled, compiled + bytecodeSize);
+        // Luau prefixes diagnostics with a zero byte, which truncates what().
+        result.error.assign(compiled + (version == 0 ? 1 : 0), compiled + bytecodeSize);
         std::free(compiled);
         return result;
     }

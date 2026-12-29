@@ -214,12 +214,10 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
 
     o << "local function " << nJoin << "()\n"
          "if not " << nGate << "(" << gateArg << ") then return " << nPoison << "() end\n"
-         "local e={} local n=0\n"
-         "for i=1,#" << A << " do n+=1 e[n]=" << A << "[i] end\n"
-         "for i=1,#" << B << " do n+=1 e[n]=" << B << "[i] end\n"
-         "for i=1,#" << C << " do n+=1 e[n]=" << C << "[i] end\n"
-         "for i=1,#" << D << " do n+=1 e[n]=" << D << "[i] end\n"
-      << A << "," << B << "," << C << "," << D << "=nil,nil,nil,nil\n"
+         "local e=table.create(#" << A << "+#" << B << "+#" << C << "+#" << D << ") local n=1\n";
+    for (const auto& chunk : {A, B, C, D})
+        o << "table.move(" << chunk << ",1,#" << chunk << ",n,e) n+=#" << chunk << "\n";
+    o << A << "," << B << "," << C << "," << D << "=nil,nil,nil,nil\n"
          "local a=0\n"
          "for i=1,#e do local c=e[i] a=bit32.bxor(a+c+bit32.band(bit32.lshift(a,3),0xFFFFFFFF),bit32.rshift(a,5)) end\n"
          "if a~=" << nSum << " then for i=1,#e do e[i]=bit32.band(bit32.bxor(e[i]," << (s & 255) << "),255) end end\n"
@@ -230,9 +228,11 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
          "return e\n"
          "end\n";
 
+    // Integrity checks are complete. The transformation reads each byte once
+    // in ascending order, so the joined array can be reused in place.
     o << "local function " << nDec << "(e)\n"
          "if type(e)~=\"table\" or #e<16 then return " << nPoison << "() end\n"
-         "local sd=" << nSeed << " local st=mix32(bit32.bxor(sd,0xA5A5A5A5)) local t={}\n"
+         "local sd=" << nSeed << " local st=mix32(bit32.bxor(sd,0xA5A5A5A5)) local t=e\n"
          "for i=1,#e do\n"
          "local k=bit32.band(bit32.bxor(st,bit32.rshift(st,8),bit32.rshift(st,16)),255)\n"
          "local c=e[i] t[i]=bit32.band(bit32.bxor(c,k),255)\n"
@@ -252,13 +252,13 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
          "if bit32.bxor(magic,mm)~=bit32.bxor(" << FLY_MAGIC << ",mm) and bit32.bxor(magic,mm)~=bit32.bxor(" << LPR2_MAGIC
       << ",mm) then return nil,0,{} end\n"
          "local bseed=u32() local ver=u8() local nproto=u32() local mainId=u32()\n"
-         "if nproto<1 or nproto>512 or mainId>=nproto then return nil,0,{} end\n"
+         "if ver~=" << int(VM_VERSION) << " or nproto<1 or nproto>" << MAX_PROTOS << " or mainId>=nproto then return nil,0,{} end\n"
          "local P={}\n"
          "for pi=1,nproto do\n"
          "local ms=u8() local np=u8() local nu=u8() local iv=u8() if iv~=0 then iv=1 end\n"
          "local ncode=u32()\n"
-         "if ncode<1 or ncode>250000 then return nil,0,{} end\n"
-         "local code={}\n"
+         "if ncode<1 or ncode>" << MAX_WORDS << " then return nil,0,{} end\n"
+         "local code=table.create(ncode)\n"
          "for i=1,ncode do\n"
          "local w=u32()\n"
          "local r=bit32.band(bit32.rshift(bseed,3),7)+1\n"
@@ -270,8 +270,8 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
          "code[i]=bit32.bxor(w,k)\n"
          "end\n"
          "local nk=u32()\n"
-         "if nk>10000 then return nil,0,{} end\n"
-         "local K={}\n"
+         "if nk>" << MAX_CONSTANTS << " then return nil,0,{} end\n"
+         "local K=table.create(nk) local strings=false\n"
          "for i=1,nk do\n"
          "local ty=u8()\n"
          "if ty==0 then K[i]=nil\n"
@@ -282,13 +282,13 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
          "K[i]=ok and num or 0\n"
          "elseif ty==3 then\n"
          "local len=u32()\n"
-         "if len>100000 then return nil,0,{} end\n"
-         "local bb={} for j=1,len do bb[j]=u8() end\n"
-         "K[i]={__s=1,b=bb}\n"
+         "if len>" << MAX_STRING_BYTES << " then return nil,0,{} end\n"
+         "local bb=table.create(len) for j=1,len do bb[j]=u8() end\n"
+         "K[i]={__s=1,b=bb} strings=true\n"
          "else K[i]=nil end\n"
          "end\n"
          "local nc=u32()\n"
-         "if nc>512 then return nil,0,{} end\n"
+         "if nc>" << MAX_PROTOS << " then return nil,0,{} end\n"
          "local ch={} for i=1,nc do ch[i]=u32() if ch[i]>=nproto then return nil,0,{} end end\n"
          "local csum=0 for i=1,#code do csum=bit32.bxor(csum,code[i]) end\n"
          // Integrity re-check during execution used to rescan the whole
@@ -316,7 +316,7 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
          "end\n"
          "end\n"
          "end\n"
-         "P[pi]={a=np,c=code,k=K,ch=ch,va=iv~=0,ms=ms,cs=csum,bs=bseed,nk=nk,si=sidx,sv=sval}\n"
+         "P[pi]={a=np,c=code,k=K,ch=ch,va=iv~=0,ms=ms,cs=csum,bs=bseed,nk=nk,strings=strings,si=sidx,sv=sval}\n"
          "end\n"
          "local inv={} local isk=" << nIsk << "\n"
          "for i=0,63 do inv[i]=bit32.bxor(" << nQ0 << "[i+1],isk+i*17)-1 end\n"
@@ -401,221 +401,306 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
     o << "local function " << nOpen << "(cell,bs)\n"
          "if type(cell)~=\"table\" or cell.__s~=1 then return cell end\n"
          "local bb=cell.b if not bb then return \"\" end\n"
-         "local c={}\n"
+         "local c=table.create(#bb) local high=bit32.rshift(bs,8)\n"
          "for j=1,#bb do\n"
          "local ch=bb[j]\n"
          "local k1=bit32.band(bs+(j-1)*13,255)\n"
-         "local k2=bit32.band(bit32.rshift(bs,8)+(j-1)*37+91,255)\n"
+         "local k2=bit32.band(high+(j-1)*37+91,255)\n"
          "c[j]=string.char(bit32.band(bit32.bxor(ch,k1,k2),255))\n"
          "end return table.concat(c)\n"
          "end\n";
 
-    o << "local function " << nKn << "(proto,word)\n"
-         "if type(word)~=\"number\" then return word end\n"
-         "if bit32.band(word,0x80000000)==0 then return word end\n"
-         "local raw=bit32.band(word,0x7FFFFFFF)\n"
-         "local nK=proto.nk or (proto.k and #proto.k) or 0\n"
-         "if raw>=nK then return nil end\n"
-         "return " << nOpen << "(proto.k[raw+1],proto.bs or 0)\n"
-         "end\n";
+    // Do not replace sealed entries in the prototype. Reuse only short strings
+    // in the active call, with a fixed bound even for large constant pools.
+    o << "local " << nKn << "={__index=function(t,idx)\n"
+         "local cell=t.pool[idx]\n"
+         "if type(cell)~=\"table\" then return cell end\n"
+         "local v=" << nOpen << "(cell,t.bs)\n"
+         "if t.n<64 and #v<=64 then t[idx]=v t.n+=1 end\n"
+         "return v\n"
+         "end}\n";
 
-    // Roblox constructors are shared across calls within one generated script.
-    o << "local extract=bit32.extract\n"
-         "local CSNew,NSNew\n"
-         "pcall(function() CSNew=ColorSequence.new end)\n"
-         "pcall(function() NSNew=NumberSequence.new end)\n"
-         "local function okp(t,kind)\n"
-         "if type(t)~=\"table\" then return t end local o={}\n"
-         "for i=1,64 do local v=rawget(t,i) if v==nil then break end if typeof(v)==kind then o[#o+1]=v end end\n"
-         "return #o>0 and o or t end\n";
+    // Open reference captures read the live slot. A register write therefore
+    // needs neither a helper call nor a search for a matching captured value.
+    // On CLOSEUPVALS detach the cell before Luau reuses that slot.
+    o << R"luau(local function uvget(box)
+    if box.frame then return box.frame[box.slot] end
+    return box.value
+end
+local function uvset(box,v)
+    if box.frame then box.frame[box.slot]=v else box.value=v end
+end
+local function closeRefs(boxes,first)
+    for slot,box in boxes do
+        if slot>=first then
+            box.value=box.frame[slot]
+            box.frame=nil
+            boxes[slot]=nil
+        end
+    end
+end
+local CSNew,NSNew
+pcall(function() CSNew=ColorSequence.new end)
+pcall(function() NSNew=NumberSequence.new end)
+local function okp(t,kind)
+    local o={}
+    for i=1,64 do
+        local v=rawget(t,i)
+        if v==nil then break end
+        if typeof(v)==kind then o[#o+1]=v end
+    end
+    return #o>0 and o or t
+end
+local create,pack,unpackRange,move=table.create,table.pack,table.unpack,table.move
+)luau";
 
-    o << "local function " << nX << "(P,inv,E,pid,args,ups)\n"
-         "local CAP=38\n"
-         "if type(P)~=\"table\" or type(pid)~=\"number\" or pid<0 or pid>=#P then return end\n"
-         "local proto=P[pid+1] if not proto then return end\n"
-         "local reg={} local top=0 local nparam=proto.a or 0 local varargs={}\n"
-         "local maxr=(proto.ms or 32)+8\n"
-         "if args then for i=1,nparam do reg[i]=args[i] top=i end\n"
-         "for i=nparam+1,#args do varargs[#varargs+1]=args[i] end end\n"
-         "ups=ups or {}\n"
-         "local function setR(i,v)\n"
-         "if i<1 or i>maxr then return end\n"
-         "reg[i]=v if i>top then top=i end\n"
-         "local bx=reg.__boxes if bx and bx[i] then bx[i][1]=v end\n"
-         "end\n"
-         "local function uvget(i)\n"
-         "local u=ups[i]\n"
-         "if type(u)==\"table\" and rawget(u,\"__box\")==true then return u[1] end\n"
-         "return u\n"
-         "end\n"
-         "local function uvset(i,v)\n"
-         "local u=ups[i]\n"
-         "if type(u)==\"table\" and rawget(u,\"__box\")==true then\n"
-         "u[1]=v\n"
-         "if type(u.__reg)==\"table\" and type(u.__idx)==\"number\" then\n"
-         "u.__reg[u.__idx]=v\n"
-         "local pbx=u.__reg.__boxes\n"
-         "if pbx and pbx[u.__idx] then pbx[u.__idx][1]=v end\n"
-         "end\n"
-         "else ups[i]=v end\n"
-         "end\n"
-         "local pc,code,steps,lim,tickchk=1,proto.c,0," << (watchdog ? "50000000" : "1e15") << ",0\n"
-         "while pc<=#code do\n"
-         "steps+=1 if steps>lim then return end\n"
-         "tickchk+=1 if tickchk>=16384 then tickchk=0 local si,sv=proto.si,proto.sv if si then for i=1,#si do if code[si[i]]~=sv[i] then return end end end end\n"
-         "local inst=code[pc]\n"
-         "local op=inv[extract(inst,0,8)]\n"
-         "if op==nil or op<0 then return end\n"
-         "local A=extract(inst,8,8) local B=extract(inst,16,8) local C=extract(inst,24,8)\n"
-         "local Dd=B+C*256 if Dd>=32768 then Dd-=65536 end\n"
-         "local Ra,Rb,Rc=A+1,B+1,C+1\n"
-         // Inline dispatch avoids allocating a handler table and closures per frame.
-         "if op==0 then setR(Ra,reg[Rb])\n"
-         "elseif op==1 then pc+=1 if pc>#code then return end setR(Ra," << nKn << "(proto,code[pc]))\n"
-         "elseif op==2 then setR(Ra,nil)\n"
-         "elseif op==3 then setR(Ra,B~=0)\n"
-         "elseif op==4 then setR(Ra,(reg[Rb] or 0)+(reg[Rc] or 0))\n"
-         "elseif op==5 then setR(Ra,(reg[Rb] or 0)-(reg[Rc] or 0))\n"
-         "elseif op==6 then setR(Ra,(reg[Rb] or 0)*(reg[Rc] or 0))\n"
-         "elseif op==7 then setR(Ra,(reg[Rb] or 0)/(reg[Rc] or 1))\n"
-         "elseif op==8 then setR(Ra,(reg[Rb] or 0)%(reg[Rc] or 1))\n"
-         "elseif op==9 then setR(Ra,(reg[Rb] or 0)^(reg[Rc] or 1))\n"
-         "elseif op==10 then setR(Ra,-(reg[Rb] or 0))\n"
-         "elseif op==11 then setR(Ra,not reg[Rb])\n"
-         "elseif op==12 then local t=reg[Rb] setR(Ra,type(t)==\"table\" and #t or (type(t)==\"string\" and #t or 0))\n"
-         "elseif op==13 then local t=\"\" for i=Rb,Rc do t..=tostring(reg[i] or \"\") end setR(Ra,t)\n"
-         "elseif op==14 then pc+=Dd\n"
-         "elseif op==15 then if reg[Ra] then pc+=Dd end\n"
-         "elseif op==16 then if not reg[Ra] then pc+=Dd end\n"
-         "elseif op==17 then local ok=(reg[Ra]==reg[Rb]) if C~=0 then ok=not ok end if not ok then pc+=1 end\n"
-         "elseif op==18 then local ok=(reg[Ra] or 0)<(reg[Rb] or 0) if C~=0 then ok=not ok end if not ok then pc+=1 end\n"
-         "elseif op==19 then local ok=(reg[Ra] or 0)<=(reg[Rb] or 0) if C~=0 then ok=not ok end if not ok then pc+=1 end\n"
-         "elseif op==20 then pc+=1 if pc>#code then return end setR(Ra,E[" << nKn << "(proto,code[pc])])\n"
-         "elseif op==21 then pc+=1 if pc>#code then return end E[" << nKn << "(proto,code[pc])]=reg[Ra]\n"
-         // GETTABLE/SETTABLE and friends used to guard every access with
-         // "if t then ... else <silently do nothing> end". That's wrong:
-         // real Lua raises "attempt to index a nil value" here, and
-         // scripts routinely rely on pcall() to catch exactly that (e.g.
-         // networkingFolder:FindFirstChild(name) returning nil, then code
-         // doing remote:InvokeServer() inside a pcall). Silently no-oping
-         // instead of erroring meant pcall() never saw a failure at all --
-         // the call just vanished and execution carried on with stale/nil
-         // registers, which looks like "nothing happens, no errors" from
-         // outside. Let real Lua indexing semantics apply so these raise
-         // naturally and propagate to whatever pcall the script itself set
-         // up, exactly like unobfuscated code.
-         "elseif op==22 then setR(Ra,reg[Rb][reg[Rc]])\n"
-         "elseif op==23 then reg[Rb][reg[Rc]]=reg[Ra]\n"
-         "elseif op==24 then pc+=1 if pc>#code then return end local key=" << nKn << "(proto,code[pc]) setR(Ra,reg[Rb][key])\n"
-         "elseif op==25 then pc+=1 if pc>#code then return end local key=" << nKn << "(proto,code[pc]) reg[Rb][key]=reg[Ra]\n"
-         "elseif op==26 then setR(Ra,{})\n"
-         "elseif op==41 then setR(Ra,reg[Rb][C+1])\n"
-         "elseif op==42 then reg[Rb][C+1]=reg[Ra]\n"
-         "elseif op==34 then setR(A+1,uvget(B+1))\n"
-         "elseif op==35 then uvset(B+1,reg[A+1])\n"
-         "elseif op==39 then if reg[Rb] then setR(Ra,reg[Rc]) else setR(Ra,reg[Rb]) end\n"
-         "elseif op==40 then if reg[Rb] then setR(Ra,reg[Rb]) else setR(Ra,reg[Rc]) end\n"
-         "elseif op==43 then setR(Ra,math.floor((reg[Rb] or 0)/(reg[Rc] or 1)))\n"
-         "elseif op==33 then pc+=1 if pc>#code then return end local key=" << nKn << "(proto,code[pc]) local obj=reg[Rb] setR(Ra+1,obj) setR(Ra,obj[key]) if top<Ra+1 then top=Ra+1 end\n"
-         // SETLIST: A = table reg, B = source start reg, C = count+1 (0 = top), AUX = start index, values at Rb..
-         "elseif op==36 then\n"
-         "pc+=1 if pc>#code then return end\n"
-         "local start=code[pc]\n"
-         "if type(start)~=\"number\" or start<1 or start>1000000 then start=1 end\n"
-         "local t=reg[Ra]\n"
-         "local cnt\n"
-         "if C==0 then cnt=math.max(0,top-Rb+1) else cnt=C-1 end\n"
-         "if type(t)==\"table\" and cnt>0 then\n"
-         "for i=1,cnt do rawset(t,start+i-1,reg[Rb+i-1]) end\n"
-         "end\n"
-         "elseif op==32 then if B==0 then for i=1,#varargs do setR(Ra+i-1,varargs[i]) end top=Ra+#varargs-1 if top<0 then top=0 end elseif B==1 then top=math.max(0,Ra-1) else local n=B-1 for i=1,n do setR(Ra+i-1,varargs[i]) end top=Ra+n-1 end\n"
-         // CALL used to wrap the actual invocation in its own pcall() and
-         // silently drop BOTH a non-callable fn and any error the called
-         // function raised ("if not ok then return end"). That ate every
-         // runtime error anywhere in the protected script -- a call that
-         // should raise (nil value, a real bug inside the callee) just
-         // silently produced no return values and execution carried on,
-         // so even the script's OWN pcall()-based error handling never
-         // saw anything go wrong. Let the call happen directly so Lua's
-         // real call/error semantics apply and propagate normally to
-         // whatever pcall the script itself set up (or terminate the
-         // thread the same way unobfuscated code would if nothing
-         // catches it) -- exactly matching real Lua behavior.
-         "elseif op==27 then\n"
-         "local narg if B==0 then narg=math.max(0,top-Ra) if narg>48 then narg=48 end else narg=B-1 end\n"
-         "local fn=reg[Ra] local first=reg[Ra+1]\n"
-         "local ret\n"
-         "if narg>=1 and type(first)==\"table\" and type(fn)==\"function\" and (fn==CSNew or fn==NSNew) then\n"
-         "first=okp(first,if fn==CSNew then \"ColorSequenceKeypoint\" else \"NumberSequenceKeypoint\")\n"
-         "ret=table.pack(fn(first,table.unpack(reg,Ra+2,Ra+narg)))\n"
-         "elseif C==1 then fn(table.unpack(reg,Ra+1,Ra+narg)) top=Ra-1 pc+=1 continue\n"
-         "elseif C==2 then local result=fn(table.unpack(reg,Ra+1,Ra+narg)) setR(Ra,result) top=Ra pc+=1 continue\n"
-         "else ret=table.pack(fn(table.unpack(reg,Ra+1,Ra+narg))) end\n"
-         "if C==0 then for i=1,ret.n do setR(Ra+i-1,ret[i]) end top=Ra+math.max(ret.n,0)-1 if top<0 then top=0 end\n"
-         "elseif C==1 then top=math.max(0,Ra-1) else for i=1,C-1 do setR(Ra+i-1,ret[i]) end top=Ra+(C-1)-1 end\n"
-         "elseif op==28 then local nret=if B==0 then math.max(0,top-Ra+1) else B-1 return table.unpack(reg,Ra,Ra+nret-1)\n"
-         "elseif op==30 then local limit=tonumber(reg[Ra]) or 0 local step=tonumber(reg[Ra+1]) or 1 local idx=tonumber(reg[Ra+2]) or 0 if (step>=0 and idx>limit) or (step<0 and idx<limit) then pc+=Dd else setR(Ra+3,idx) end\n"
-         "elseif op==29 then local limit=tonumber(reg[Ra]) or 0 local step=tonumber(reg[Ra+1]) or 1 local idx=(tonumber(reg[Ra+2]) or 0)+step setR(Ra+2,idx) if (step>=0 and idx<=limit) or (step<0 and idx>=limit) then setR(Ra+3,idx) pc+=Dd end\n"
-         // TFORCALL/FORGLOOP: always drive the real iterator function (gen(state,ctl)).
-         // Correct for ipairs, pairs, and custom iterators alike -- a bare table is
-         // only ever wrapped with pairs() as a defensive fallback, never assumed to be
-         // under array-style ipairs iteration (that assumption previously made pairs()
-         // over hash-only tables iterate zero elements). The jump offset Dd is used
-         // as-is (translator.cpp computes it relative to the correct base already).
-         "elseif op==37 then\n"
-         "local gen,state,idx=reg[Ra],reg[Ra+1],reg[Ra+2]\n"
-         "if type(gen)==\"table\" then\n"
-         "local ok,g,s,c=pcall(pairs,gen)\n"
-         "if not ok or type(g)~=\"function\" then pc+=1 continue end\n"
-         "setR(Ra,g) setR(Ra+1,s) setR(Ra+2,c)\n"
-         "gen,state,idx=g,s,c\n"
-         "end\n"
-         "if type(gen)~=\"function\" then pc+=1 continue end\n"
-         "local ok,r1,r2,r3,r4=pcall(function() return gen(state,idx) end)\n"
-         "if not ok or r1==nil then pc+=1 continue end\n"
-         "setR(Ra+2,r1)\n"
-         "setR(Ra+3,r1)\n"
-         "setR(Ra+4,r2)\n"
-         "setR(Ra+5,r3)\n"
-         "setR(Ra+6,r4)\n"
-         "if top<Ra+6 then top=Ra+6 end\n"
-         "pc+=Dd\n"
-         "elseif op==31 then\n"
-         "pc+=1 if pc>#code then return end local child=code[pc] or 0\n"
-         "local cid=proto.ch[child+1] or 0\n"
-         "if cid<0 or cid>=#P then pc+=1 continue end\n"
-         "local parentReg,parentUps=reg,ups\n"
-         "if not parentReg.__boxes then parentReg.__boxes={} end\n"
-         // The new closure's upvalue list is filled in below, but the closure
-         // itself must be written into Ra *first*: a recursive local function
-         // (local function f() ... f() ... end) captures its own register by
-         // value, and that capture has to observe the freshly-created closure,
-         // not whatever stale value (typically nil) was sitting in Ra before.
-         // 'stored' is the same Lua table the closure already closes over, so
-         // populating it afterwards is safe -- the closure only reads it when
-         // actually called, by which point it's fully populated.
-         "local stored={}\n"
-         "setR(Ra,function(...) return " << nX << "(P,inv,E,cid,{...},stored) end)\n"
-         "local ui=1\n"
-         "while pc+1<=#code do\n"
-         "local ni=code[pc+1] if inv[bit32.band(ni,255)]~=CAP then break end pc+=1\n"
-         "local ca=bit32.band(bit32.rshift(ni,8),255) local cb=bit32.band(bit32.rshift(ni,16),255)\n"
-         "if ca==2 then stored[ui]=parentUps[cb+1]\n"
-         "elseif ca==1 then\n"
-         "local idx=cb+1 local box=parentReg.__boxes[idx]\n"
-         "if not box then box={__box=true,parentReg[idx],__reg=parentReg,__idx=idx} parentReg.__boxes[idx]=box end\n"
-         "stored[ui]=box\n"
-         "else stored[ui]=parentReg[cb+1] end\n"
-         "ui+=1 if ui>128 then break end end\n"
-         "elseif op==38 then\n"
-         "elseif op==44 then local ok=(reg[Ra]==reg[Rb]) if C~=0 then ok=not ok end if not ok then pc+=1 end\n"
-         "elseif op==45 then\n"
-         "elseif op==46 then pc+=1 if pc>#code then return end setR(Ra,E[" << nKn << "(proto,code[pc])])\n"
-         "elseif op==47 then local fn=reg[Ra] local ret=fn(reg[Rb]) if C~=0 then setR(Ra,ret) end\n"
-         "else return end\n"
-         "pc+=1\n"
-         "end\n"
-         "end\n";
+    // Only open-ended CALL and VARARG produce a dynamic stack top. Fixed
+    // instructions have explicit counts, including zero results. Never infer
+    // the number of arguments or returns from a table with possible nil holes.
+    // Build a closure once instead of adding a forwarding frame to every
+    // call. Registers, varargs and short string caches are still call-local.
+    o << "local function " << nX << "(P,inv,E,proto,ups)\n"
+      << R"luau(return function(...)
+local code,K,bs,nparam=proto.c,proto.k,proto.bs,proto.a
+local reg=create(proto.ms)
+local top=nparam
+local varargs,boxes
+local refs=ups.refs
+if proto.va then
+    varargs=pack(...)
+    if nparam>0 then move(varargs,1,nparam,1,reg) end
+elseif nparam==1 then reg[1]=...
+elseif nparam==2 then reg[1],reg[2]=...
+elseif nparam==3 then reg[1],reg[2],reg[3]=...
+elseif nparam>3 then move({...},1,nparam,1,reg) end
+local keys=if proto.strings then setmetatable({pool=K,bs=bs,n=0},)luau" << nKn << R"luau() else K
+local pc,last,steps,tickchk=1,#code,0,16384
+while pc<=last do
+    steps+=1
+)luau";
+    if (watchdog)
+        o << "    if steps>50000000 then return end\n";
+    o << R"luau(    if steps==tickchk then
+        tickchk+=16384
+        local si,sv=proto.si,proto.sv
+        for i=1,#si do if code[si[i]]~=sv[i] then return end end
+    end
+    local inst=code[pc]
+    pc+=1
+    local op=inv[inst%256]
+    local Ra=inst//256%256+1
+    local D=inst//65536
+    local Rb=D%256+1
+    local Rc=D//256+1
+)luau";
+
+    // All operand words are unsigned 32-bit numbers. The instruction pointer
+    // now denotes the first AUX word (or the following instruction).
+    const char* offset = "(if D>=32768 then D-65536 else D)";
+    std::array<std::ostringstream, size_t(Op::COUNT)> handlers;
+    auto branch = [&](Op opcode) -> std::ostream& {
+        return handlers[size_t(opcode)];
+    };
+    const char* field = "if Rc==256 then Rc=code[pc]-2147483647 pc+=1 end ";
+
+    branch(Op::MOVE) << "reg[Ra]=reg[Rb]\n";
+    branch(Op::ADD) << "reg[Ra]=reg[Rb]+reg[Rc]\n";
+    branch(Op::ADDK) << "reg[Ra]=reg[Rb]+K[Rc]\n";
+    branch(Op::FORLOOP) << R"luau(
+        local limit,step=reg[Ra],reg[Ra+1]
+        local idx=reg[Ra+2]+step
+        reg[Ra+2]=idx
+        if (step>0 and idx<=limit) or (step<=0 and idx>=limit) then
+            pc+=)luau" << offset << "\n        end\n";
+    branch(Op::GETUPVAL) << "local box=refs and refs[Rb] if box then reg[Ra]=uvget(box) else reg[Ra]=ups[Rb] end\n";
+    branch(Op::LOADN) << "reg[Ra]=" << offset << "\n";
+    branch(Op::LOADK) << "reg[Ra]=keys[D+1]\n";
+    branch(Op::GETTABLE) << "reg[Ra]=reg[Rb][reg[Rc]]\n";
+    branch(Op::SETTABLE) << "reg[Rb][reg[Rc]]=reg[Ra]\n";
+    branch(Op::GETTABLEKS) << field << "reg[Ra]=reg[Rb][keys[Rc]]\n";
+    branch(Op::SETTABLEKS) << field << "reg[Rb][keys[Rc]]=reg[Ra]\n";
+    branch(Op::NAMECALL) << field << "local obj=reg[Rb] reg[Ra+1]=obj reg[Ra]=obj[keys[Rc]]\n";
+    branch(Op::GETIMPORT) << "reg[Ra]=E[keys[Rb]][keys[Rc]]\n";
+    branch(Op::SUPER_GETK) << "reg[Ra]=E[keys[D+1]]\n";
+
+    // Common fixed arities need no temporary result table. Keep the general
+    // path for variable arities, including calls ending in one or more nils.
+    branch(Op::CALL) << R"luau(
+        local fn=reg[Ra]
+        local narg=if Rb==1 then top-Ra else Rb-2
+        local first=reg[Ra+1]
+        local ret
+        if narg>=1 and (fn==CSNew or fn==NSNew) and type(fn)=="function" and type(first)=="table" then
+            first=okp(first,if fn==CSNew then "ColorSequenceKeypoint" else "NumberSequenceKeypoint")
+            ret=pack(fn(first,unpackRange(reg,Ra+2,Ra+narg)))
+        elseif Rc==3 then
+            if narg==1 then reg[Ra]=fn(first)
+            elseif narg==2 then reg[Ra]=fn(first,reg[Ra+2])
+            elseif narg==0 then reg[Ra]=fn()
+            elseif narg==3 then reg[Ra]=fn(first,reg[Ra+2],reg[Ra+3])
+            else reg[Ra]=fn(unpackRange(reg,Ra+1,Ra+narg)) end
+            continue
+        elseif Rc==2 then
+            if narg==1 then fn(first)
+            elseif narg==2 then fn(first,reg[Ra+2])
+            elseif narg==0 then fn()
+            else fn(unpackRange(reg,Ra+1,Ra+narg)) end
+            continue
+        elseif Rc==4 then
+            reg[Ra],reg[Ra+1]=fn(unpackRange(reg,Ra+1,Ra+narg))
+            continue
+        else
+            ret=pack(fn(unpackRange(reg,Ra+1,Ra+narg)))
+        end
+        local n=if Rc==1 then ret.n else Rc-2
+        move(ret,1,n,Ra,reg)
+        if Rc==1 then top=Ra+n-1 end
+)luau";
+    branch(Op::RETURN) << R"luau(
+        if boxes then closeRefs(boxes,1) end
+        if Rb==3 then return reg[Ra] end
+        if Rb==2 then return end
+        if Rb==4 then return reg[Ra],reg[Ra+1] end
+        return unpackRange(reg,Ra,if Rb==1 then top else Ra+Rb-3)
+)luau";
+    branch(Op::MULK) << "reg[Ra]=reg[Rb]*K[Rc]\n";
+    branch(Op::MODK) << "reg[Ra]=reg[Rb]%K[Rc]\n";
+    branch(Op::SUBK) << "reg[Ra]=reg[Rb]-K[Rc]\n";
+    branch(Op::JMP) << "pc+=" << offset << "\n";
+    for (Op op : {Op::JEQK, Op::JNEK}) {
+        branch(op) << "local aux=code[pc] local value\n"
+            "        if aux>=2147483648 then value=keys[aux-2147483647]\n"
+            "        elseif aux~=0 then value=aux==2 end\n"
+            "        if reg[Ra]" << (op == Op::JEQK ? "==" : "~=")
+            << "value then pc+=" << offset << " else pc+=1 end\n";
+    }
+    branch(Op::LOADNIL) << "reg[Ra]=nil\n";
+    branch(Op::LOADBOOL) << "reg[Ra]=Rb~=1\n";
+    branch(Op::SUB) << "reg[Ra]=reg[Rb]-reg[Rc]\n";
+    branch(Op::MUL) << "reg[Ra]=reg[Rb]*reg[Rc]\n";
+    branch(Op::DIV) << "reg[Ra]=reg[Rb]/reg[Rc]\n";
+    branch(Op::MOD) << "reg[Ra]=reg[Rb]%reg[Rc]\n";
+    branch(Op::POW) << "reg[Ra]=reg[Rb]^reg[Rc]\n";
+    branch(Op::IDIV) << "reg[Ra]=reg[Rb]//reg[Rc]\n";
+    branch(Op::DIVK) << "reg[Ra]=reg[Rb]/K[Rc]\n";
+    branch(Op::POWK) << "reg[Ra]=reg[Rb]^K[Rc]\n";
+    branch(Op::IDIVK) << "reg[Ra]=reg[Rb]//K[Rc]\n";
+    branch(Op::SUBRK) << "reg[Ra]=K[Rb]-reg[Rc]\n";
+    branch(Op::DIVRK) << "reg[Ra]=K[Rb]/reg[Rc]\n";
+    branch(Op::UNM) << "reg[Ra]=-reg[Rb]\n";
+    branch(Op::NOT) << "reg[Ra]=not reg[Rb]\n";
+    branch(Op::LEN) << "reg[Ra]=#reg[Rb]\n";
+    branch(Op::CONCAT) << R"luau(
+        local v=reg[Rc]
+        for i=Rc-1,Rb,-1 do v=reg[i]..v end
+        reg[Ra]=v
+)luau";
+    branch(Op::JMPIF) << "if reg[Ra] then pc+=" << offset << " end\n";
+    branch(Op::JMPIFNOT) << "if not reg[Ra] then pc+=" << offset << " end\n";
+    branch(Op::JMPX) << "pc+=(inst//256+8388608)%16777216-8388608\n";
+    branch(Op::EQ) << "pc=if (reg[Ra]==reg[Rb])==(Rc==1) then code[pc] else pc+1\n";
+    branch(Op::LT) << "pc=if (reg[Ra]<reg[Rb])==(Rc==1) then code[pc] else pc+1\n";
+    branch(Op::LE) << "pc=if (reg[Ra]<=reg[Rb])==(Rc==1) then code[pc] else pc+1\n";
+    branch(Op::GETGLOBAL) << "reg[Ra]=E[keys[D+1]]\n";
+    branch(Op::SETGLOBAL) << "E[keys[D+1]]=reg[Ra]\n";
+    branch(Op::NEWTABLE) << "reg[Ra]={}\n";
+    branch(Op::INITFIELD) << "local pair=code[pc] pc+=1 reg[Ra][keys[pair%65536+1]]=keys[pair//65536+1]\n";
+    branch(Op::GETTABLEN) << "reg[Ra]=reg[Rb][Rc]\n";
+    branch(Op::SETTABLEN) << "reg[Rb][Rc]=reg[Ra]\n";
+    branch(Op::SETUPVAL) << "local box=refs and refs[Rb] if box then uvset(box,reg[Ra]) else ups[Rb]=reg[Ra] end\n";
+    branch(Op::AND) << "reg[Ra]=reg[Rb] and reg[Rc]\n";
+    branch(Op::OR) << "reg[Ra]=reg[Rb] or reg[Rc]\n";
+    branch(Op::ANDK) << "reg[Ra]=reg[Rb] and keys[Rc]\n";
+    branch(Op::ORK) << "reg[Ra]=reg[Rb] or keys[Rc]\n";
+    branch(Op::SETLIST) << R"luau(
+        local start=code[pc] pc+=1
+        local finish=if Rc==1 then top else Rb+Rc-3
+        move(reg,Rb,finish,start,reg[Ra])
+)luau";
+    branch(Op::VARARG) << R"luau(
+        local n=if Rb==1 then math.max(0,varargs.n-nparam) else Rb-2
+        move(varargs,nparam+1,nparam+n,Ra,reg)
+        if Rb==1 then top=Ra+n-1 end
+)luau";
+    branch(Op::FORPREP) << R"luau(
+        local limit,step,idx=tonumber(reg[Ra]),tonumber(reg[Ra+1]),tonumber(reg[Ra+2])
+        if not (limit and step and idx) then error("invalid numeric for loop") end
+        reg[Ra],reg[Ra+1],reg[Ra+2]=limit,step,idx
+        if not ((step>0 and idx<=limit) or (step<=0 and idx>=limit)) then pc+=)luau" << offset << " end\n";
+    branch(Op::FORGPREP) << R"luau(
+        local gen=reg[Ra]
+        if type(gen)~="function" then
+            local mt=getmetatable(gen)
+            local iter=type(mt)=="table" and rawget(mt,"__iter")
+            if iter then
+                reg[Ra],reg[Ra+1],reg[Ra+2]=iter(gen)
+            elseif type(gen)=="table" and not (type(mt)=="table" and rawget(mt,"__call")) then
+                reg[Ra],reg[Ra+1],reg[Ra+2]=pairs(gen)
+            end
+        end
+        pc+=)luau" << offset << "\n";
+    branch(Op::FORGLOOP) << R"luau(
+        local gen,state,idx=reg[Ra],reg[Ra+1],reg[Ra+2]
+        local n=code[pc]
+        if n==2 then reg[Ra+3],reg[Ra+4]=gen(state,idx)
+        elseif n==1 then reg[Ra+3]=gen(state,idx)
+        else move(pack(gen(state,idx)),1,n,Ra+3,reg) end
+        local nextIndex=reg[Ra+3]
+        if nextIndex~=nil then reg[Ra+2]=nextIndex pc+=)luau" << offset << " else pc+=1 end\n";
+    branch(Op::CLOSEUPVALS) << "if boxes then closeRefs(boxes,Ra) end\n";
+    // Install the closure before capturing its own register for recursion.
+    branch(Op::CLOSURE) << R"luau(
+        local child=P[proto.ch[code[pc]+1]+1] pc+=1
+        local stored={}
+        reg[Ra]=)luau" << nX << R"luau((P,inv,E,child,stored)
+        local ui=1
+        while pc<=last do
+            local ni=code[pc]
+            if inv[ni%256]~=)luau" << int(Op::CAPTURE) << R"luau( then break end
+            pc+=1
+            local ca,slot=ni//256%256,ni//65536%256+1
+            local ref
+            if ca==2 then
+                ref=refs and refs[slot]
+                stored[ui]=ups[slot]
+            elseif ca==1 then
+                boxes=boxes or {}
+                local box=boxes[slot]
+                if not box then
+                    box={frame=reg,slot=slot}
+                    boxes[slot]=box
+                end
+                ref=box
+            else stored[ui]=reg[slot] end
+            if ref then
+                stored.refs=stored.refs or {}
+                stored.refs[ui]=ref
+            end
+            ui+=1
+        end
+)luau";
+    branch(Op::CAPTURE) << "continue\n";
+    branch(Op::EQK) << "if (reg[Ra]==reg[Rb])==(Rc~=1) then pc+=1 end\n";
+    branch(Op::JUNK) << "continue\n";
+    branch(Op::SUPER_CALLK) << "local ret=reg[Ra](reg[Rb]) if Rc~=1 then reg[Ra]=ret end\n";
+    // Bound the length of the comparison chain for less common operations.
+    // This tree is generated once in C++; there is no Luau handler allocation.
+    auto dispatch = [&](auto&& self, size_t first, size_t last) -> void {
+        if (last - first > 5) {
+            size_t mid = (first + last) / 2;
+            o << "if op<" << mid << " then\n";
+            self(self, first, mid);
+            o << "else\n";
+            self(self, mid, last);
+            o << "end\n";
+            return;
+        }
+        for (size_t i = first; i < last; ++i)
+            o << (i == first ? "if" : "elseif") << " op==" << i << " then " << handlers[i].str();
+        o << "else return end\n";
+    };
+    dispatch(dispatch, 0, handlers.size());
+    o << "end\nend\nend\n";
 
     o << "local function " << nMain << "()\n"
          "local e=" << nJoin << "()\n"
@@ -624,7 +709,7 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
          "local P,mainId,inv=" << nParse << "(t) t=nil\n"
          "if type(P)~=\"table\" then return end\n"
          "local E=" << nEnv << "()\n"
-         "return " << nX << "(P,inv,E,mainId)\n"
+         "return " << nX << "(P,inv,E,P[mainId+1],{})()\n"
          "end\n";
 
     if (heads == 2)
@@ -632,20 +717,10 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
     else
         o << "return " << nMain << "()\n";
 
-    // Per-build identifier scrambling: several of the VM's own internal
-    // identifiers (the opcode dispatch table, register array, upvalue
-    // accessors, ...) were still literal fixed strings above, which is
-    // exactly the kind of stable signature a generic/cross-obfuscator
-    // deobfuscator pattern-matches on. Rename them here to fresh
-    // per-build random names derived from the same seed-based hid()
-    // scheme already used elsewhere, via a whole-word text substitution
-    // over the fully assembled source. This only renames local
-    // identifiers that are internal to the emitted interpreter itself
-    // (never Lua keywords, never real Roblox/global API names, never
-    // string-literal content), so it changes no runtime behavior.
+    // Keep per-build substitutions limited to the VM's private identifiers.
     static const char* kRenameTokens[] = {
-        "Z", "reg", "uvget", "uvset", "setR", "varargs", "tickchk",
-        "parentReg", "parentUps", "stored", "nparam",
+        "reg", "uvget", "uvset", "closeRefs", "varargs", "tickchk",
+        "refs", "boxes", "stored", "nparam",
     };
     std::string src = o.str();
     for (const char* tok : kRenameTokens) {

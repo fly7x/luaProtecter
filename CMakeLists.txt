@@ -9,8 +9,7 @@ set(LUAU_BUILD_WEB OFF CACHE BOOL "" FORCE)
 set(LUAU_BUILD_SHARED OFF CACHE BOOL "" FORCE)
 add_subdirectory(third_party/luau)
 
-add_executable(luaProtecter
-    src/main.cpp
+add_library(protector_core STATIC
     src/compiler.cpp
     src/transformer.cpp
     src/comments.cpp
@@ -22,7 +21,7 @@ add_executable(luaProtecter
     src/ast_pipeline.cpp
 )
 
-target_include_directories(luaProtecter PRIVATE
+target_include_directories(protector_core PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/luau/VM/src
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/luau/VM/include
@@ -32,11 +31,14 @@ target_include_directories(luaProtecter PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/luau/Common/include
 )
 
-target_link_libraries(luaProtecter PRIVATE
+target_link_libraries(protector_core PUBLIC
     Luau.Compiler
     Luau.Ast
     Luau.VM
 )
+
+add_executable(luaProtecter src/main.cpp)
+target_link_libraries(luaProtecter PRIVATE protector_core)
 
 if(UNIX AND NOT APPLE)
     target_link_libraries(luaProtecter PRIVATE pthread)
@@ -51,4 +53,10 @@ if(BUILD_TESTING)
     target_include_directories(comment_tests PRIVATE src)
     target_link_libraries(comment_tests PRIVATE Luau.Ast)
     add_test(NAME luau_comments COMMAND comment_tests)
+
+    add_executable(runtime_tests tests/runtime.cpp)
+    target_include_directories(runtime_tests PRIVATE src)
+    target_link_libraries(runtime_tests PRIVATE protector_core)
+    add_test(NAME vm_semantics COMMAND runtime_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/semantics.luau)
+    set_tests_properties(vm_semantics PROPERTIES TIMEOUT 60)
 endif()

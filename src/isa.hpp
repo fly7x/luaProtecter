@@ -10,6 +10,15 @@ namespace Protect {
 constexpr uint32_t FLY_MAGIC  = 0x33594C46u; // 'FLY3' LE
 constexpr uint32_t LPR2_MAGIC = 0x3252504Cu; // 'LPR2' LE
 
+// The instruction encoding is private to each generated script. The outer
+// envelope stays unchanged; the bundled interpreter checks this inner version.
+constexpr uint8_t VM_VERSION = 4;
+constexpr size_t MAX_PROTOS = 512;
+constexpr size_t MAX_WORDS = 250000;
+constexpr size_t MAX_CONSTANTS = 10000;
+constexpr size_t MAX_STRING_BYTES = 100000;
+static_assert(MAX_CONSTANTS <= 32768, "LOADK uses a signed 16-bit index");
+
 enum class Op : uint8_t {
     MOVE = 0,
     LOADK = 1,
@@ -59,7 +68,27 @@ enum class Op : uint8_t {
     JUNK = 45,
     SUPER_GETK = 46,
     SUPER_CALLK = 47,
-    COUNT = 48
+    // Arithmetic with a numeric constant avoids a LOADK and scratch register.
+    ADDK = 48,
+    SUBK = 49,
+    MULK = 50,
+    DIVK = 51,
+    MODK = 52,
+    POWK = 53,
+    IDIVK = 54,
+    SUBRK = 55,
+    DIVRK = 56,
+    LOADN = 57,
+    ANDK = 58,
+    ORK = 59,
+    JEQK = 60,
+    JNEK = 61,
+    CLOSEUPVALS = 62,
+    JMPX = 63,
+    GETIMPORT = 64,
+    FORGPREP = 65,
+    INITFIELD = 66,
+    COUNT = 67
 };
 
 inline uint32_t packABC(uint8_t op, uint8_t a, uint8_t b, uint8_t c) {
