@@ -103,6 +103,21 @@ for i = 1, 50 do
     obj.value = i
     assert(obj:read("value") == i, "method receiver")
 end
+-- Match a LocalScript call where the method receiver and its string key
+-- are followed by an open argument list with an object and a trailing nil.
+local receiver = {}
+local other = {}
+function receiver:record(key, ...)
+    assert(self == receiver and type(key) == "string" and key == "Name", "method key")
+    assert(select("#", ...) == 2 and (...) == other and select(2, ...) == nil, "open method args")
+    return self, key
+end
+local function arguments() return "Name", other, nil end
+for i=1,30 do
+    local ok, item, key = pcall(function() return receiver:record(arguments()) end)
+    assert(ok and item == receiver and key == "Name", "method results")
+end
+
 local meta = setmetatable({}, {
     __add=function(_,rhs) return rhs + 4 end,
     __len=function() return 9 end,

@@ -39,8 +39,8 @@
   <div class="mode-bar">
     <label for="mode">Mode</label>
     <select id="mode" class="mode-select">
-      <option value="1">1 VM — single interpreter</option>
-      <option value="2" selected>2 VM — outer + inner (nested)</option>
+      <option value="1">Mode 1 — single interpreter</option>
+      <option value="2" selected>Mode 2 — VM with entry wrapper</option>
       <option value="hybrid">Hybrid — native + encrypted payload</option>
     </select>
   </div>
@@ -64,7 +64,7 @@
       <span id="status">Ready</span>
     </div>
   </div>
-  <p class="mode-hint" id="modeHint">mode: 2-VM · outer+inner nested · private ISA · POST /api/obfuscate</p>
+  <p class="mode-hint" id="modeHint">mode: 2 · VM with entry wrapper · verified bytecode · POST /api/obfuscate</p>
 </main>
 
 <footer>

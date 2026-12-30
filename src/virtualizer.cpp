@@ -1,11 +1,14 @@
 #include "virtualizer.hpp"
-#include "isa.hpp"
+#include "program.hpp"
+#include "verification.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <functional>
+#include <stdexcept>
+#include <unordered_set>
 #include <sstream>
 #include <vector>
 
@@ -14,7 +17,7 @@ namespace Protect {
 namespace {
 // These pairs use the existing instruction bodies. The first must always
 // fall through with no AUX word. The cache skips extended field accesses.
-// The second instruction keeps its own entry, even if it is a jump target.
+// Pairing is confined to basic blocks verified at load time.
 struct OpPair {
     Op first;
     Op second;
@@ -30,6 +33,7 @@ constexpr OpPair pairs[] = {
     {Op::LOADN, Op::LOADN}, {Op::MOVE, Op::MOVE}, {Op::MOVE, Op::ADDK}, {Op::LOADK, Op::MOVE},
     {Op::GETIMPORT, Op::LOADK}, {Op::LEN, Op::ADD}, {Op::LOADBOOL, Op::JMP}, {Op::LOADBOOL, Op::LOADN}
 };
+constexpr size_t cacheLimit = 1024;
 constexpr size_t normalCount = size_t(Op::COUNT);
 constexpr size_t numPairs = sizeof(pairs) / sizeof(pairs[0]);
 } // namespace
@@ -62,30 +66,38 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob) co
 }
 
 std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
-                                               const Options& options) const {
+                                               const Options& options, const ProgramUsage* usage) const {
+    // Only emit implementations that the compiler actually used. Tests that
+    // feed raw serializer fixtures use the complete interpreter.
+    // Dispatch directly on the same byte values used by the assembler.
+    // Neither path needs a second lookup or a normalized instruction cache.
+    const OpcodeMap map = makeOpcodeMap(seed_);
+    auto opcode = [&](Op op) { return unsigned(map[size_t(op)]); };
+    struct Handler { size_t id, index; };
+    std::vector<Handler> active;
+    for (size_t i = 0; i < normalCount; ++i)
+        if (!usage || usage->used[i]) active.push_back({map[i], i});
+    if (active.empty()) throw std::runtime_error("empty VM instruction set");
+    auto enabledPair = [&](size_t i) {
+        return !usage || usage->adjacent[size_t(pairs[i].first)][size_t(pairs[i].second)];
+    };
+    for (size_t i = 0; i < numPairs; ++i)
+        if (enabledPair(i)) active.push_back({256 + i, normalCount + i});
+    std::sort(active.begin(), active.end(), [](auto a, auto b) { return a.id < b.id; });
+
     const auto& rawIn = encryptedBlob.data();
-    if (rawIn.empty())
-        return "return\n";
-
-    std::vector<uint8_t> raw = rawIn;
-    if (raw.size() >= 16) {
-        uint32_t mag = uint32_t(raw[0]) | (uint32_t(raw[1]) << 8) |
-                       (uint32_t(raw[2]) << 16) | (uint32_t(raw[3]) << 24);
-        if (mag == FLY_MAGIC || mag == LPR2_MAGIC) {
-            uint32_t outerSeed = uint32_t(raw[8]) | (uint32_t(raw[9]) << 8) |
-                                 (uint32_t(raw[10]) << 16) | (uint32_t(raw[11]) << 24);
-            uint32_t osz = uint32_t(raw[12]) | (uint32_t(raw[13]) << 8) |
-                           (uint32_t(raw[14]) << 16) | (uint32_t(raw[15]) << 24);
-            if (16 + osz <= raw.size()) {
-                std::vector<uint8_t> payload(raw.begin() + 16, raw.begin() + 16 + osz);
-                decryptBlock(payload, outerSeed);
-                raw = std::move(payload);
-            }
-        }
-    }
-
-    uint32_t s = seed_;
-    std::vector<uint8_t> bytes = raw;
+    if (rawIn.size() < 16 || rawIn.size() - 16 > MAX_PAYLOAD_BYTES)
+        throw std::runtime_error("invalid VM envelope size");
+    auto header = [&](size_t i) {
+        return uint32_t(rawIn[i]) | (uint32_t(rawIn[i+1]) << 8) |
+               (uint32_t(rawIn[i+2]) << 16) | (uint32_t(rawIn[i+3]) << 24);
+    };
+    if (header(0) != FLY_MAGIC || header(4) != 3 || header(8) != seed_ ||
+        header(12) != rawIn.size() - 16)
+        throw std::runtime_error("invalid VM envelope");
+    std::vector<uint8_t> bytes(rawIn.begin() + 16, rawIn.end());
+    decryptBlock(bytes, seed_);
+    const uint32_t s = seed_;
     uint32_t st = mix32(s ^ 0xA5A5A5A5u);
     uint32_t sum = 0;
     for (size_t i = 0; i < bytes.size(); ++i) {
@@ -102,50 +114,23 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
         sum2 = mix32(sum2);
     }
 
-    uint32_t fakeSum = mix32(sum ^ 0xBADF00Du);
-    uint32_t fakeSum2 = mix32(sum2 ^ 0xC0FFEE);
-
-    size_t n = bytes.size();
-    size_t n1 = n / 4, n2 = n / 4, n3 = n / 4, n4 = n - n1 - n2 - n3;
-
     int heads = (options.heads <= 1) ? 1 : 2;
-    bool watchdog = options.watchdog;
-
-    auto map = makeOpcodeMap(s);
-    std::array<int, 256> invtbl{};
-    for (int i = 0; i < 256; ++i)
-        invtbl[static_cast<size_t>(i)] = -1;
-    for (size_t logical = 0; logical < map.size(); ++logical)
-        invtbl[map[logical]] = int(logical);
-
-    uint32_t bound = mix32(s ^ sum ^ 0xC0DEC0DEu);
-    uint32_t invSeal = mix32(bound ^ 0xD00DFEED);
-    std::array<int, 256> invEnc{};
-    for (int i = 0; i < 256; ++i)
-        invEnc[static_cast<size_t>(i)] =
-            int(uint32_t(invtbl[static_cast<size_t>(i)] + 1) ^ (invSeal + uint32_t(i) * 17u));
-
+    const bool watchdog = options.watchdog;
+    const uint64_t stop = watchdog ? uint64_t(options.stepLimit) + 1 : 0;
+    // Avoid collisions between the private names within a build.
+    std::unordered_set<std::string> names;
     auto hid = [&](uint32_t tag) {
         uint32_t h = mix32(s ^ sum ^ tag ^ 0x811C9DC5u);
         char buf[16];
-        std::snprintf(buf, sizeof(buf), "_%x", h & 0xFFFFFFu);
+        do {
+            std::snprintf(buf, sizeof(buf), "_%x", h++);
+        } while (!names.emplace(buf).second);
         return std::string(buf);
     };
 
-    const std::string A = hid(1), B = hid(2), C = hid(3), D = hid(4);
-    const std::string Dx = hid(5), Dy = hid(6);
-    const std::string nQ0 = hid(20), nQ1 = hid(21), nQ2 = hid(22), nQ3 = hid(23);
-    const std::string nSum = hid(30), nSeed = hid(31), nIsk = hid(32), nSum2 = hid(33);
-    const std::string nFake1 = hid(34), nFake2 = hid(35);
-    const std::string nJoin = hid(40), nDec = hid(41), nParse = hid(42);
+    const std::string nJoin = hid(40), nParse = hid(42);
     const std::string nEnv = hid(50), nOpen = hid(52), nKn = hid(53);
     const std::string nX = hid(60), nMain = hid(61);
-    const std::string nGate = hid(71), nPoison = hid(72), nRT = hid(73);
-    const std::string nWm = hid(90);
-
-    uint32_t gateXor = s ^ 0x51EED;
-    uint32_t gateArg = s ^ sum;
-    uint32_t gateExpect = mix32(gateArg ^ gateXor) & 255u;
     uint32_t buildId = mix32(s ^ sum ^ 0xF1F0F1F0u);
 
     std::ostringstream o;
@@ -153,7 +138,7 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
     o << "--[[\n"
          "  ╔══════════════════════════════════════════╗\n"
          "  ║          FŁÝ  ·  FLYX  Protection         ║\n"
-         "  ║   Custom VM  ·  sealed ISA  ·  dual-head  ║\n"
+         "  ║   Custom VM  ·  verified bytecode  ·  v5  ║\n"
          "  ║   Build " << std::hex << (buildId & 0xFFFFFFFFu) << std::dec
       << "  ·  do not redistribute      ║\n"
          "  ╚══════════════════════════════════════════╝\n"
@@ -174,117 +159,82 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
          "return x\n"
          "end\n";
 
-    o << "local function " << nPoison << "()\n"
-         "local t={} for i=1,16 do t[i]=mix32(" << s << "+i)%256 end return t\n"
-         "end\n";
-
-    o << "local " << nRT << "=(function()\n"
-         "local r=" << (s & 0xFFFF) << "\n"
-         "pcall(function() if tick then r=bit32.bxor(r,bit32.band(math.floor(tick()*1e6),0xFFFF)) end end)\n"
-         "return bit32.band(r,0xFFFF)\n"
-         "end)()\n";
-
-    auto emitArr = [&](const std::string& name, size_t off, size_t len) {
-        o << "local " << name << "={";
-        for (size_t i = 0; i < len; ++i) {
-            if (i) o << ",";
-            if (i && (i % 32) == 0) o << "\n";
-            o << int(bytes[off + i]);
-        }
-        o << "}\n";
-    };
-    auto emitDecoy = [&](const std::string& name, size_t len, uint32_t tag) {
-        o << "local " << name << "={";
-        for (size_t i = 0; i < len; ++i) {
-            if (i) o << ",";
-            o << int(mix32(tag + uint32_t(i) * 0x9E3779B9u) & 255u);
-        }
-        o << "}\n";
-    };
-
-    emitArr(A, 0, n1);
-    emitDecoy(Dx, (n1 > 8 ? n1 / 2 : 8), s ^ 0x1111);
-    emitArr(B, n1, n2);
-    emitDecoy(Dy, (n2 > 8 ? n2 / 2 : 8), s ^ 0x2222);
-    emitArr(C, n1 + n2, n3);
-    emitArr(D, n1 + n2 + n3, n4);
-
-    auto emitInvSlice = [&](const std::string& name, int start) {
-        o << "local " << name << "={";
-        for (int i = 0; i < 64; ++i) {
-            if (i) o << ",";
-            o << invEnc[static_cast<size_t>(start + i)];
-        }
-        o << "}\n";
-    };
-    emitInvSlice(nQ0, 0);
-    emitInvSlice(nQ1, 64);
-    emitInvSlice(nQ2, 128);
-    emitInvSlice(nQ3, 192);
-
-    o << "local " << nSum << "=" << sum
-      << " local " << nSum2 << "=" << sum2
-      << " local " << nFake1 << "=" << fakeSum
-      << " local " << nFake2 << "=" << fakeSum2
-      << " local " << nSeed << "=" << s
-      << " local " << nIsk << "=" << invSeal
-      << " local " << nWm << "=" << buildId << "\n";
-
-    o << "local function " << nGate << "(x)\n"
-         "local v=mix32(bit32.bxor(x or 0," << gateXor << "))\n"
-         "return bit32.band(v,255)==" << gateExpect << "\n"
-         "end\n";
-
-    o << "local function " << nJoin << "()\n"
-         "if not " << nGate << "(" << gateArg << ") then return " << nPoison << "() end\n"
-         "local e=table.create(#" << A << "+#" << B << "+#" << C << "+#" << D << ") local n=1\n";
-    for (const auto& chunk : {A, B, C, D})
-        o << "table.move(" << chunk << ",1,#" << chunk << ",n,e) n+=#" << chunk << "\n";
-    o << A << "," << B << "," << C << "," << D << "=nil,nil,nil,nil\n"
-         "local a=0\n"
-         "for i=1,#e do local c=e[i] a=bit32.bxor(a+c+bit32.band(bit32.lshift(a,3),0xFFFFFFFF),bit32.rshift(a,5)) end\n"
-         "if a~=" << nSum << " then for i=1,#e do e[i]=bit32.band(bit32.bxor(e[i]," << (s & 255) << "),255) end end\n"
-         "local b=0x811C9DC5\n"
-         "for i=1,#e do b=bit32.bxor(b,e[i]+(i-1)*0x01000193) b=mix32(b) end\n"
-         "if b~=" << nSum2 << " then for i=1,#e do e[i]=bit32.band(e[i]+i,255) end end\n"
-         "if a==" << nFake1 << " or b==" << nFake2 << " then return " << nPoison << "() end\n"
-         "return e\n"
-         "end\n";
-
-    // Integrity checks are complete. The transformation reads each byte once
-    // in ascending order, so the joined array can be reused in place.
-    o << "local function " << nDec << "(e)\n"
-         "if type(e)~=\"table\" or #e<16 then return " << nPoison << "() end\n"
-         "local sd=" << nSeed << " local st=mix32(bit32.bxor(sd,0xA5A5A5A5)) local t=e\n"
-         "for i=1,#e do\n"
+    // A single binary string avoids building several large Luau number
+    // arrays. Use fixed-width escapes so adjacent digits cannot join them.
+    o << "local function fault(kind,pc) error(\"FLYX " << std::hex << buildId << std::dec
+      << " \"..kind..(if pc then \" at word \"..pc else \"\"),0) end\n"
+         "if not buffer or not table.freeze then fault(\"Luau buffer and table.freeze required\") end\n"
+         "local freeze=table.freeze\n"
+         "local maxCached=" << (options.cache == Options::Cache::Off ? 0 : cacheLimit) << "\n"
+         "local function " << nJoin << "()\n"
+         "local e=buffer.fromstring(\"";
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        unsigned char value = bytes[i];
+        if (i && i % 64 == 0) o << "\\z\n";
+        if (value >= 33 && value <= 126 && value != '\\' && value != '"')
+            o << char(value);
+        else
+            o << '\\' << char('0' + value / 100) << char('0' + value / 10 % 10) << char('0' + value % 10);
+    }
+    o << "\")\n"
+         "local n=buffer.len(e)\n"
+         "if n~=" << bytes.size() << " or n>" << MAX_PAYLOAD_BYTES << " then fault(\"payload length\") end\n"
+         "local a,b=0,0x811C9DC5\n"
+         "for i=0,n-1 do\n"
+         "local c=buffer.readu8(e,i)\n"
+         "a=bit32.bxor(a+c+bit32.lshift(a,3),bit32.rshift(a,5))\n"
+         "b=mix32(bit32.bxor(b,c+i*0x01000193))\n"
+         "end\n"
+         "if a~=" << sum << " or b~=" << sum2 << " then fault(\"payload checksum\") end\n"
+         "local st=mix32(bit32.bxor(" << s << ",0xA5A5A5A5))\n"
+         "for i=0,n-1 do\n"
          "local k=bit32.band(bit32.bxor(st,bit32.rshift(st,8),bit32.rshift(st,16)),255)\n"
-         "local c=e[i] t[i]=bit32.band(bit32.bxor(c,k),255)\n"
-         "st=mix32(st+c+(i-1)*0x9E3779B9+17)\n"
-         "end return t\n"
-         "end\n";
+         "local c=buffer.readu8(e,i) buffer.writeu8(e,i,bit32.bxor(c,k))\n"
+         // Products beyond this range can exceed the 53 bits of a Luau
+         // number. Match the C++ 32-bit arithmetic for large programs.
+         "local term=if i<3300000 then i*0x9E3779B9 else umul32(i,0x9E3779B9)\n"
+         "st=mix32(st+c+term+17)\n"
+         "end return e end\n";
 
+    emitVerifier(o, map, usage);
     o << "local function " << nParse << "(t)\n"
-         "if type(t)~=\"table\" then return nil,0,{} end\n"
-         "local p=1\n"
-         "local function u8() if p>#t then return 0 end local v=t[p] or 0 p+=1 return v end\n"
-         "local function u32() return u8()+u8()*256+u8()*65536+u8()*16777216 end\n"
-         "local magic=u32()\n"
-         "local sd=" << nSeed << " local sm=" << nSum << "\n"
-         "local bs=mix32(bit32.bxor(sd,sm,0xC0DEC0DE))\n"
-         "local mm=mix32(bit32.bxor(bs,0xBADC0FFE))\n"
-         "if bit32.bxor(magic,mm)~=bit32.bxor(" << FLY_MAGIC << ",mm) and bit32.bxor(magic,mm)~=bit32.bxor(" << LPR2_MAGIC
-      << ",mm) then return nil,0,{} end\n"
-         "local bseed=u32() local ver=u8() local nproto=u32() local mainId=u32()\n"
-         "if ver~=" << int(VM_VERSION) << " or nproto<1 or nproto>" << MAX_PROTOS << " or mainId>=nproto then return nil,0,{} end\n"
-         "local P={}\n"
+      << R"luau(local size,p=buffer.len(t),0
+local function need(n)
+    if n>size-p then fault("truncated payload") end
+end
+local function u8()
+    need(1)
+    local v=buffer.readu8(t,p)
+    p+=1
+    return v
+end
+local function u32()
+    need(4)
+    local v=buffer.readu32(t,p)
+    p+=4
+    return v
+end
+)luau"
+         "if u32()~=" << FLY_MAGIC << " then fault(\"format\") end\n"
+         "local bseed=u32()\n"
+         "if bseed~=" << s << " then fault(\"build mismatch\") end\n"
+         "if u8()~=" << int(VM_VERSION) << " then fault(\"unsupported version\") end\n"
+         "local nproto,mainId=u32(),u32()\n"
+         "if nproto<1 or nproto>" << MAX_PROTOS << " or mainId~=nproto-1 then fault(\"prototype header\") end\n"
+         "local words,constants,stringsLeft=" << MAX_TOTAL_WORDS << "," << MAX_TOTAL_CONSTANTS << "," << MAX_TOTAL_STRING_BYTES << "\n"
+         "local P,parents=table.create(nproto),{}\n"
+         "local r=bit32.band(bit32.rshift(bseed,3),7)+1\n"
+         "need(nproto*20)\n"
          "for pi=1,nproto do\n"
-         "local ms=u8() local np=u8() local nu=u8() local iv=u8() if iv~=0 then iv=1 end\n"
+         "local ms,np,nu,iv=u8(),u8(),u8(),u8()\n"
+         // Empty closures legitimately need zero registers.
+         "if np>ms or iv>1 or (pi==nproto and nu~=0) then fault(\"frame header\") end\n"
          "local ncode=u32()\n"
-         "if ncode<1 or ncode>" << MAX_WORDS << " then return nil,0,{} end\n"
+         "if ncode<1 or ncode>" << MAX_WORDS << " or ncode>words then fault(\"instruction limit\") end\n"
+         "words-=ncode need(4*ncode+8)\n"
          "local code=table.create(ncode)\n"
          "for i=1,ncode do\n"
-         "local w=u32()\n"
-         "local r=bit32.band(bit32.rshift(bseed,3),7)+1\n"
+         "local w=buffer.readu32(t,p) p+=4\n"
          "w=bit32.bor(bit32.rshift(w,r),bit32.lshift(w,32-r))\n"
          "local k=bit32.bxor(bseed,(i-1)*0x9E3779B9)\n"
          "k=bit32.bxor(k,bit32.lshift(k,13))\n"
@@ -293,64 +243,39 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
          "code[i]=bit32.bxor(w,k)\n"
          "end\n"
          "local nk=u32()\n"
-         "if nk>" << MAX_CONSTANTS << " then return nil,0,{} end\n"
+         "if nk>" << MAX_CONSTANTS << " or nk>constants then fault(\"constant limit\") end\n"
+         "constants-=nk need(nk+4)\n"
          "local K=table.create(nk) local strings=false\n"
          "for i=1,nk do\n"
          "local ty=u8()\n"
          "if ty==0 then K[i]=nil\n"
-         "elseif ty==1 then K[i]=(u8()~=0)\n"
-         "elseif ty==2 then\n"
-         "local b0,b1,b2,b3,b4,b5,b6,b7=u8(),u8(),u8(),u8(),u8(),u8(),u8(),u8()\n"
-         "local ok,num=pcall(function() return string.unpack(\"<d\",string.char(b0,b1,b2,b3,b4,b5,b6,b7)) end)\n"
-         "K[i]=ok and num or 0\n"
+         "elseif ty==1 then local v=u8() if v>1 then fault(\"invalid boolean\") end K[i]=v==1\n"
+         "elseif ty==2 then need(8) K[i]=buffer.readf64(t,p) p+=8\n"
          "elseif ty==3 then\n"
          "local len=u32()\n"
-         "if len>" << MAX_STRING_BYTES << " then return nil,0,{} end\n"
-         "local bb=table.create(len) for j=1,len do bb[j]=u8() end\n"
-         "K[i]={__s=1,b=bb} strings=true\n"
-         "else K[i]=nil end\n"
-         "end\n"
-         "local nc=u32()\n"
-         "if nc>" << MAX_PROTOS << " then return nil,0,{} end\n"
-         "local ch={} for i=1,nc do ch[i]=u32() if ch[i]>=nproto then return nil,0,{} end end\n"
-         "local csum=0 for i=1,#code do csum=bit32.bxor(csum,code[i]) end\n"
-         // Integrity re-check during execution used to rescan the whole
-         // code array every 4096 instructions -- O(#code) per check, so a
-         // long-running loop inside a large function paid for a full
-         // rescan of that function's entire bytecode over and over,
-         // dominating runtime for exactly the kind of multi-second
-         // Heartbeat-driven loops real scripts run. Replace the full scan
-         // with a small set of positions sampled across the function
-         // (evenly spaced, with a per-build pseudo-random starting
-         // offset so the sampled set isn't predictable), checked in O(1)
-         // relative to function size. Still practically effective: any
-         // in-place patch has to avoid every sampled slot, and the
-         // sampled set differs per build/per function.
-         "local sidx,sval={},{}\n"
-         "do\n"
-         "local scnt=16 if scnt>#code then scnt=#code end\n"
-         "if scnt>0 then\n"
-         "local step=math.floor(#code/scnt) if step<1 then step=1 end\n"
-         "local pos=1+(bseed%step)\n"
-         "for si=1,scnt do\n"
-         "if pos>#code then pos=((pos-1)%#code)+1 end\n"
-         "sidx[si]=pos sval[si]=code[pos]\n"
-         "pos=pos+step\n"
-         "end\n"
-         "end\n"
-         "end\n"
-         "P[pi]={a=np,c=code,runs=0,k=K,ch=ch,va=iv~=0,ms=ms,cs=csum,bs=bseed,nk=nk,strings=strings,si=sidx,sv=sval}\n"
-         "end\n"
-         "local inv={} local isk=" << nIsk << "\n"
-         "for i=0,63 do inv[i]=bit32.bxor(" << nQ0 << "[i+1],isk+i*17)-1 end\n"
-         "for i=64,127 do inv[i]=bit32.bxor(" << nQ1 << "[i-63],isk+i*17)-1 end\n"
-         "for i=128,191 do inv[i]=bit32.bxor(" << nQ2 << "[i-127],isk+i*17)-1 end\n"
-         "for i=192,255 do inv[i]=bit32.bxor(" << nQ3 << "[i-191],isk+i*17)-1 end\n"
-      << nQ0 << "," << nQ1 << "," << nQ2 << "," << nQ3 << "=nil,nil,nil,nil\n"
-         // Cache-only indices are outside the 8-bit opcode space.
-         "for i=0," << numPairs - 1 << " do inv[256+i]=" << normalCount << "+i end\n"
-         "return P,mainId,inv\n"
-         "end\n";
+         "if len>" << MAX_STRING_BYTES << " or len>stringsLeft then fault(\"string limit\") end\n"
+         "stringsLeft-=len need(len) K[i]=buffer.readstring(t,p,len) p+=len strings=true\n"
+         "else fault(\"constant tag\") end end\n"
+      << R"luau(local nc=u32()
+if nc>=pi then fault("child count") end
+need(4*nc)
+local ch=table.create(nc)
+for i=1,nc do
+    local child=u32()
+    if child>=pi-1 or parents[child] then fault("child reference") end
+    parents[child]=true
+    ch[i]=child
+end
+local fn={a=np,nu=nu,c=freeze(code),state={runs=0},k=freeze(K),ch=freeze(ch),
+    va=iv==1,ms=ms,bs=bseed,nk=nk,strings=strings}
+verify(P,fn)
+P[pi]=freeze(fn)
+end
+for i=0,nproto-2 do if not parents[i] then fault("orphan prototype") end end
+if p~=size then fault("trailing data") end
+return freeze(P),mainId
+end
+)luau";
 
     o << "local function " << nEnv << "()\n"
          "local G={}\n"
@@ -427,27 +352,32 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
     // with no scratch table for up to four bytes. Longer strings use the
     // same byte transform and avoid large variable argument lists.
     o << "local band,bxor,shift=bit32.band,bit32.bxor,bit32.rshift\n"
-         "local char,concat,unpackBytes=string.char,table.concat,table.unpack\n"
-         "local function " << nOpen << R"luau((cell,bs)
-local bb=cell.b
+         "local char,unpackBytes,at=string.char,table.unpack,string.byte\n"
+         "local function " << nOpen << R"luau((bb,bs)
 local n,high=#bb,shift(bs,8)
 if n==0 then return "" end
 if n<=4 then
-    local a=band(bxor(bb[1],bs,high+91),255)
+    local x,y,z,w=at(bb,1,n)
+    local a=band(bxor(x,bs,high+91),255)
     if n==1 then return char(a) end
-    local b=band(bxor(bb[2],bs+13,high+128),255)
+    local b=band(bxor(y,bs+13,high+128),255)
     if n==2 then return char(a,b) end
-    local c=band(bxor(bb[3],bs+26,high+165),255)
+    local c=band(bxor(z,bs+26,high+165),255)
     if n==3 then return char(a,b,c) end
-    return char(a,b,c,band(bxor(bb[4],bs+39,high+202),255))
+    return char(a,b,c,band(bxor(w,bs+39,high+202),255))
 end
-local bytes=table.create(n)
-for j=1,n do
-    local byte=band(bxor(bb[j],bs+(j-1)*13,high+(j-1)*37+91),255)
-    bytes[j]=if n<=64 then byte else char(byte)
+if n<=64 then
+    local bytes=table.create(n)
+    for j=0,n-1 do
+        bytes[j+1]=band(bxor(at(bb,j+1),bs+j*13,high+j*37+91),255)
+    end
+    return char(unpackBytes(bytes,1,n))
 end
-if n<=64 then return char(unpackBytes(bytes,1,n)) end
-return concat(bytes)
+local bytes=buffer.fromstring(bb)
+for j=0,n-1 do
+    buffer.writeu8(bytes,j,bxor(buffer.readu8(bytes,j),bs+j*13,high+j*37+91))
+end
+return buffer.tostring(bytes)
 end
 )luau";
 
@@ -455,7 +385,7 @@ end
     // in the active call, with a fixed bound even for large constant pools.
     o << "local " << nKn << "={__index=function(t,idx)\n"
          "local cell=t.pool[idx]\n"
-         "if type(cell)~=\"table\" then return cell end\n"
+         "if type(cell)~=\"string\" then return cell end\n"
          "local v=" << nOpen << "(cell,t.bs)\n"
          "if t.n<64 and #v<=64 then t[idx]=v t.n+=1 end\n"
          "return v\n"
@@ -464,6 +394,7 @@ end
     // Open reference captures read the live slot. A register write therefore
     // needs neither a helper call nor a search for a matching captured value.
     // On CLOSEUPVALS detach the cell before Luau reuses that slot.
+    const auto runtimeStart = size_t(o.tellp());
     o << R"luau(local function uvget(box)
     if box.frame then return box.frame[box.slot] end
     return box.value
@@ -493,19 +424,19 @@ local function okp(t,kind)
     return #o>0 and o or t
 end
 local create,pack,unpackRange,move=table.create,table.pack,table.unpack,table.move
-local freeze=table.freeze
-local remaining=if freeze then 4096 else 0
-local maxCached=1024
+local remaining=4096
 )luau";
 
-    // Cache numeric operands for repeatedly visited prototypes only.
+    // Full verification and frozen code replace the old periodic comparison
+    // of a handful of words. Cache numeric operands for hot prototypes only.
     // No arguments, live closures, resolved globals or strings are retained.
     o << "local joins={";
     for (size_t i = 0; i < numPairs; ++i)
-        o << "[" << int(pairs[i].first) * 256 + int(pairs[i].second) << "]=" << 256 + i << ",";
+        if (enabledPair(i))
+            o << "[" << opcode(pairs[i].first) * 256 + opcode(pairs[i].second) << "]=" << 256 + i << ",";
     o << "}\n";
-    o << R"luau(local function operands(proto,inv)
-    if proto.ops then return proto.ops end
+    o << R"luau(local function operands(proto)
+    if proto.state.ops then return proto.state.ops end
     local code=proto.c
     local size=#code
     if size>remaining or size>maxCached then return nil end
@@ -520,14 +451,14 @@ local maxCached=1024
         d[i]=if hi>=32768 then hi-65536 else hi
     end
     for i=1,size-1 do
-        if c[i]~=256 then
-            local combined=joins[inv[ids[i]]*256+inv[ids[i+1]]]
+        if at(proto.starts,i)~=0 and at(proto.starts,i+1)==1 then
+            local combined=joins[ids[i]*256+ids[i+1]]
             if combined then ids[i]=combined end
         end
     end
     remaining-=size
-    proto.ops=freeze({freeze(ids),freeze(a),freeze(b),freeze(c),freeze(d)})
-    return proto.ops
+    proto.state.ops=freeze({freeze(ids),freeze(a),freeze(b),freeze(c),freeze(d)})
+    return proto.state.ops
 end
 )luau";
 
@@ -536,7 +467,7 @@ end
     // the number of arguments or returns from a table with possible nil holes.
     // Build a closure once instead of adding a forwarding frame to every
     // call. Registers, varargs and short string caches are still call-local.
-    o << "local function " << nX << "(P,inv,E,proto,ups)\n"
+    o << "local function " << nX << "(P,E,proto,ups)\n"
       << R"luau(return function(...)
 local code,K,bs,nparam=proto.c,proto.k,proto.bs,proto.a
 local reg=create(proto.ms)
@@ -551,37 +482,39 @@ elseif nparam==2 then reg[1],reg[2]=...
 elseif nparam==3 then reg[1],reg[2],reg[3]=...
 elseif nparam>3 then move({...},1,nparam,1,reg) end
 local keys=if proto.strings then setmetatable({pool=K,bs=bs,n=0},)luau" << nKn << R"luau() else K
-local pc,last,steps,tickchk=1,#code,0,16384
+local pc,last,steps,tickchk=1,#code,0,)luau" << stop << R"luau(
 local ids,aa,bb,cc,dd
-local ops=proto.ops
+local state=proto.state
+local ops=state.ops
 if ops then
     ids,aa,bb,cc,dd=ops[1],ops[2],ops[3],ops[4],ops[5]
 elseif last<=remaining and last<=maxCached then
-    proto.runs+=1
-    tickchk=if proto.runs>=8 then 1 else 256+last*2
-end
-while pc<=last do
+    state.runs+=1
+    tickchk=if state.runs>=)luau" << (options.cache == Options::Cache::Immediate ? 1 : 8)
+      << " then 1 else 256+last*2\n";
+    // At most 2304 instructions before promotion. A smaller test budget
+    // must still stop execution before the promotion point.
+    if (watchdog && stop <= 256 + cacheLimit * 2)
+        o << "    if tickchk>" << stop << " then tickchk=" << stop << " end\n";
+    // Structural verification guarantees a return or a valid branch at the
+    // end of every path. Share a single check for promotion and the budget.
+    o << R"luau(end
+while true do
     steps+=1
+    if steps==tickchk then
 )luau";
     if (watchdog)
-        o << "    if steps>50000000 then return end\n";
-    o << R"luau(    if steps==tickchk then
-        if tickchk<16384 then
-            tickchk=16384
-            local cache=operands(proto,inv)
-            if cache then ids,aa,bb,cc,dd=cache[1],cache[2],cache[3],cache[4],cache[5] end
-        else
-            tickchk+=16384
-            local si,sv=proto.si,proto.sv
-            for i=1,#si do if code[si[i]]~=sv[i] then return end end
-        end
+        o << "        if steps==" << stop << " then fault(\"instruction budget\",pc) end\n";
+    o << "        tickchk=" << stop << R"luau(
+        local cache=operands(proto)
+        if cache then ids,aa,bb,cc,dd=cache[1],cache[2],cache[3],cache[4],cache[5] end
     end
     local op,Ra,Rb,Rc,D
     if ids then
-        op,Ra,Rb,Rc,D=inv[ids[pc]],aa[pc],bb[pc],cc[pc],dd[pc]
+        op,Ra,Rb,Rc,D=ids[pc],aa[pc],bb[pc],cc[pc],dd[pc]
     else
         local inst=code[pc]
-        op=inv[inst%256]
+        op=inst%256
         Ra=inst//256%256+1
         D=inst//65536
         Rb=D%256+1
@@ -594,8 +527,8 @@ while pc<=last do
     // D is signed. Constant pool indices fit in its positive range.
     // pc denotes the first AUX word or the following instruction.
     std::array<std::ostringstream, normalCount + numPairs> handlers;
-    auto branch = [&](Op opcode) -> std::ostream& {
-        return handlers[size_t(opcode)];
+    auto branch = [&](Op op) -> std::ostream& {
+        return handlers[size_t(op)];
     };
     const char* field = "if Rc==256 then Rc=code[pc]-2147483647 pc+=1 end ";
 
@@ -757,11 +690,9 @@ while pc<=last do
     branch(Op::CLOSURE) << R"luau(
         local child=P[proto.ch[code[pc]+1]+1] pc+=1
         local stored={}
-        reg[Ra]=)luau" << nX << R"luau((P,inv,E,child,stored)
-        local ui=1
-        while pc<=last do
+        reg[Ra]=)luau" << nX << R"luau((P,E,child,stored)
+        for ui=1,child.nu do
             local ni=code[pc]
-            if inv[ni%256]~=)luau" << int(Op::CAPTURE) << R"luau( then break end
             pc+=1
             local ca,slot=ni//256%256,ni//65536%256+1
             local ref
@@ -781,22 +712,21 @@ while pc<=last do
                 stored.refs=stored.refs or {}
                 stored.refs[ui]=ref
             end
-            ui+=1
         end
 )luau";
-    branch(Op::CAPTURE) << "continue\n";
+    branch(Op::CAPTURE) << "fault(\"misplaced capture\",pc-1)\n";
     branch(Op::EQK) << "if (reg[Ra]==reg[Rb])==(Rc~=1) then pc+=1 end\n";
     branch(Op::JUNK) << "continue\n";
     branch(Op::SUPER_CALLK) << "local ret=reg[Ra](reg[Rb]) if Rc~=1 then reg[Ra]=ret end\n";
-    // Stop between the two instructions at periodic integrity checks or
-    // the watchdog limit. The regular dispatch then handles the next word.
+    // A pair runs only after cache promotion. Account for its second word
+    // separately so a budget violation reports the same PC in both paths.
     for (size_t i = 0; i < numPairs; ++i) {
+        if (!enabledPair(i)) continue;
         auto& out = handlers[normalCount + i];
         const auto& pair = pairs[i];
         out << handlers[size_t(pair.first)].str();
-        out << "if steps+1==tickchk";
-        if (watchdog) out << " or steps==50000000";
-        out << " then continue end steps+=1 ";
+        if (watchdog) out << "if steps==" << options.stepLimit << " then fault(\"instruction budget\",pc) end ";
+        out << "steps+=1 ";
         const auto& body = handlers[size_t(pair.second)].str();
         if (body.find("Ra") != std::string::npos) out << "Ra=aa[pc] ";
         if (body.find("Rb") != std::string::npos) out << "Rb=bb[pc] ";
@@ -809,7 +739,7 @@ while pc<=last do
     auto dispatch = [&](auto&& self, size_t first, size_t last) -> void {
         if (last - first > 5) {
             size_t mid = (first + last) / 2;
-            o << "if op<" << mid << " then\n";
+            o << "if op<" << active[mid].id << " then\n";
             self(self, first, mid);
             o << "else\n";
             self(self, mid, last);
@@ -817,20 +747,16 @@ while pc<=last do
             return;
         }
         for (size_t i = first; i < last; ++i)
-            o << (i == first ? "if" : "elseif") << " op==" << i << " then " << handlers[i].str();
-        o << "else return end\n";
+            o << (i == first ? "if" : "elseif") << " op==" << active[i].id << " then " << handlers[active[i].index].str();
+        o << "else fault(\"dispatch\",pc-1) end\n";
     };
-    dispatch(dispatch, 0, handlers.size());
+    dispatch(dispatch, 0, active.size());
     o << "end\nend\nend\n";
 
     o << "local function " << nMain << "()\n"
-         "local e=" << nJoin << "()\n"
-         "local t=" << nDec << "(e) e=nil\n"
-         "if type(t)~=\"table\" then return end\n"
-         "local P,mainId,inv=" << nParse << "(t) t=nil\n"
-         "if type(P)~=\"table\" then return end\n"
+         "local P,mainId=" << nParse << "(" << nJoin << "())\n"
          "local E=" << nEnv << "()\n"
-         "return " << nX << "(P,inv,E,P[mainId+1],{})()\n"
+         "return " << nX << "(P,E,P[mainId+1],{})()\n"
          "end\n";
 
     if (heads == 2)
@@ -843,9 +769,14 @@ while pc<=last do
         "reg", "uvget", "uvset", "closeRefs", "varargs", "tickchk",
         "refs", "boxes", "stored", "nparam",
     };
-    std::string src = o.str();
+    // Keep binary data out of the identifier pass. Copy the (potentially
+    // multi-megabyte) prefix once, irrespective of the number of tokens.
+    std::string prefix = o.str();
+    std::string src = prefix.substr(runtimeStart);
+    prefix.resize(runtimeStart);
+    uint32_t tokenId = 0x5000u;
     for (const char* tok : kRenameTokens) {
-        std::string newName = hid(0x5000u + uint32_t(std::hash<std::string>{}(tok) & 0xFFFu));
+        std::string newName = hid(tokenId++);
         std::string out;
         out.reserve(src.size());
         size_t i = 0;
@@ -867,7 +798,8 @@ while pc<=last do
         }
         src = std::move(out);
     }
-    return src;
+    prefix += src;
+    return prefix;
 }
 
 } // namespace Protect

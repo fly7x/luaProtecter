@@ -1,7 +1,7 @@
 #pragma once
 
 #include "bytecode.hpp"
-#include "isa.hpp"
+#include "program.hpp"
 
 #include <array>
 #include <cstdint>
@@ -19,6 +19,7 @@ public:
         std::vector<Protect::FlyProto> protos;
         uint32_t mainId = 0;
         Bytecode encoded;
+        Protect::ProgramUsage usage;
     };
 
     explicit Translator(uint32_t seed = 0);
@@ -32,7 +33,7 @@ public:
     bool remapPublic(const std::vector<uint32_t>& code,
                      Protect::FlyProto& proto,
                      std::string& err,
-                     Proto* luauProto) const;
+                     Proto* luauProto, Protect::ProgramUsage* usage = nullptr) const;
 
     Bytecode encodeCustom(const std::vector<Protect::FlyProto>& protos,
                           uint32_t mainId) const;
@@ -42,21 +43,15 @@ public:
     }
 
 private:
-    struct Reader {
-        uint8_t u8();
-        uint32_t u32();
-        uint32_t varint();
-        std::string bytes(uint32_t n);
-    };
-
     bool remapFunction(const std::vector<uint32_t>& luauCode,
                        Protect::FlyProto& proto,
                        std::string& err,
-                       Proto* luauProto) const;
+                       Proto* luauProto, Protect::ProgramUsage* usage = nullptr) const;
 
     bool parseLuau(const std::vector<uint8_t>& data,
                    std::vector<Protect::FlyProto>& out,
                    uint32_t& mainId,
+                   Protect::ProgramUsage& usage,
                    std::string& err) const;
 
     uint32_t seed_;

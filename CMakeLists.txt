@@ -18,6 +18,8 @@ add_library(protector_core STATIC
     src/virtualizer.cpp
     src/vm.cpp
     src/translator.cpp
+    src/program.cpp
+    src/verification.cpp
     src/ast_pipeline.cpp
 )
 
@@ -58,5 +60,16 @@ if(BUILD_TESTING)
     target_include_directories(runtime_tests PRIVATE src)
     target_link_libraries(runtime_tests PRIVATE protector_core)
     add_test(NAME vm_semantics COMMAND runtime_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/semantics.luau)
-    set_tests_properties(vm_semantics PROPERTIES TIMEOUT 60)
+    add_executable(verification_tests tests/verification.cpp)
+    target_include_directories(verification_tests PRIVATE src)
+    target_link_libraries(verification_tests PRIVATE protector_core)
+    add_test(NAME vm_verification COMMAND verification_tests)
+    set_tests_properties(vm_semantics vm_verification PROPERTIES TIMEOUT 60)
+
+    # The optional offline signing utility adds no server or Roblox dependency.
+    find_program(NODE_EXECUTABLE NAMES node)
+    if(NODE_EXECUTABLE)
+        add_test(NAME release_signatures COMMAND ${NODE_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/release.mjs)
+        set_tests_properties(release_signatures PROPERTIES TIMEOUT 30)
+    endif()
 endif()

@@ -57,22 +57,22 @@
       <ol>
         <li>Open the <a href="/obfuscator">obfuscator</a>.</li>
         <li>Paste your script into <code class="inline">input.lua</code>.</li>
-        <li>Choose a <a href="#modes">mode</a> — 2 VM is the default and the one most people want.</li>
+        <li>Choose a <a href="#modes">mode</a> — Mode 2 is the default.</li>
         <li>Click <strong>Protect</strong>. The result appears in <code class="inline">output.lua</code> on the right.</li>
         <li>Click <strong>Copy</strong> and use the output exactly like your original file — it's still plain Luau.</li>
       </ol>
-      <div class="note">Protected output is a drop-in replacement for your original script. Nothing about how you run or require it changes.</div>
+      <div class="note">Test behavior and frame time in Roblox Studio before publishing. A LocalScript contains everything needed to run its logic. Keep credentials and trusted permission checks out of it.</div>
     </section>
 
     <section class="doc-section" id="modes">
       <h2>Modes</h2>
-      <p>Every script goes through the same four <a href="#pipeline-stages">pipeline stages</a>; the mode changes how they're assembled.</p>
+      <p>Modes 1 and 2 use the same <a href="#pipeline-stages">VM pipeline</a>. Both produce a standalone Luau file.</p>
       <table class="config-table">
         <thead><tr><th>Mode</th><th>Shape</th><th>When to use it</th></tr></thead>
         <tbody>
-          <tr><td>1</td><td>Single interpreter</td><td>Smaller output, one VM layer. Good for scripts where size matters more than depth of protection.</td></tr>
-          <tr><td>2</td><td>Outer + inner (nested)</td><td>The default. A second VM wraps the first, so a reader has to get through two layers instead of one.</td></tr>
-          <tr><td>hybrid</td><td>Encrypted payload + <code class="inline">loadstring</code></td><td>Skips virtualization in favor of a single encrypted payload decoded at runtime — faster to protect, structurally different from modes 1 and 2.</td></tr>
+          <tr><td>1</td><td>Single interpreter</td><td>Calls the generated interpreter directly.</td></tr>
+          <tr><td>2</td><td>VM with entry wrapper</td><td>The default. An extra function starts the same interpreter as Mode 1.</td></tr>
+          <tr><td>hybrid</td><td>Encrypted payload + <code class="inline">loadstring</code></td><td>Loads source dynamically. Standard Roblox LocalScripts cannot use this mode.</td></tr>
         </tbody>
       </table>
     </section>
@@ -82,11 +82,11 @@
       <h3>Virtualize</h3>
       <p>Your script is compiled and remapped onto a private instruction set, then run by an interpreter generated for that specific build.</p>
       <h3>Mutate</h3>
-      <p>The opcode map, local names, and dispatch keys are regenerated per build. Two scripts protected back to back won't share a byte-for-byte structure, even if the source was identical.</p>
-      <h3>Lock constants</h3>
-      <p>String and number literals leave the output encoded rather than as plain text, and are only reconstructed at the point they're used.</p>
+      <p>The compiler drops unreachable code, unused constants and unused handlers. The opcode map varies between builds.</p>
+      <h3>Encode constants</h3>
+      <p>The VM reads numbers at startup and decodes strings as needed. The compiler can replace private table fields with numeric slots when only direct field accesses use the table.</p>
       <h3>Integrity</h3>
-      <p>Before the dispatch loop starts, a payload checksum and a small anti-debug probe run ahead of your script's own logic.</p>
+      <p>Before running your code, the loader checks the payload length, checksums, instructions, branch targets and closure data. These checks detect damage. They cannot establish who published the file.</p>
     </section>
 
     <section class="doc-section" id="api">
@@ -121,20 +121,22 @@ Content-Type: application/json
       <ul>
         <li><strong>Missing code</strong> — the request needs a non-empty <code class="inline">code</code> (or <code class="inline">source</code>) field, or the API returns an error immediately.</li>
         <li><strong>Request size</strong> — very large scripts may need to be split or sent via the API rather than pasted, depending on how the obfuscator page's editor handles them.</li>
-        <li><strong>Unknown mode values</strong> — anything other than <code class="inline">1</code>, <code class="inline">2</code>, or <code class="inline">hybrid</code> falls back to the 2-VM default rather than failing.</li>
+        <li><strong>VM limits</strong> — up to 512 functions, 500,000 instruction and data words, 100,000 constants, 4 MiB of string data and 8 MiB of serialized payload. A function can use up to 250,000 words and 10,000 constants. A single string can hold up to 100,000 bytes.</li>
+        <li><strong>Instruction budget</strong> — a VM call raises an error after 50 million instructions. Time in native functions and other calls has a separate cost.</li>
+        <li><strong>Unknown mode values</strong> fall back to Mode 2. The API also accepts the existing mode aliases.</li>
       </ul>
     </section>
 
     <section class="doc-section" id="faq">
       <h2>FAQ</h2>
       <h3>Does protected output run differently from the original?</h3>
-      <p>No. Every stage is built to preserve behavior — what changes is how the file reads, not what it does when it runs.</p>
+      <p>Interpretation adds runtime work, especially in loops and frequent callbacks. Errors reference the generated file. Test timing and results with your actual workload.</p>
       <h3>Is obfuscation reversible?</h3>
-      <p>No obfuscator makes a script impossible to read with enough effort. FŁY's job is to raise the cost of that effort well past what copying a public script would normally take.</p>
+      <p>Yes. A reader can reconstruct client behavior even when the original comments and variable names are gone.</p>
       <h3>Do I need anything installed to run the output?</h3>
-      <p>No. The result is a plain Luau file — no native binaries, no runtime dependency beyond whatever already runs your Luau scripts.</p>
+      <p>Modes 1 and 2 require a current Luau runtime with <code class="inline">buffer</code> and <code class="inline">table.freeze</code>. Roblox provides both.</p>
       <h3>Which mode should I start with?</h3>
-      <p>Mode 2 (the default) is the right starting point for most scripts. Try hybrid if you want faster turnaround and don't need the nested-VM structure.</p>
+      <p>Start with Mode 2 for Roblox LocalScripts. It runs locally without downloading code or calling <code class="inline">loadstring</code>.</p>
     </section>
 
   </main>

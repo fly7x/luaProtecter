@@ -1,0 +1,80 @@
+# FLYX VM v5
+
+Mode 2 produces a single Luau file for a current Roblox LocalScript. It runs without a network request, a server script, a supplied key, or dynamic source loading. Mode 1 calls the same interpreter directly. Mode 2 adds an entry function and remains the CLI and website default. Hybrid is unchanged and needs dynamic loading.
+
+## What a recipient can learn
+
+**Treat the logic you ship to the client as recoverable.** A recipient has the interpreter and everything needed to execute it. The compiler can eliminate data that the program never needs. It cannot hide observable behavior, UI text or Roblox API names required at runtime. Keep credentials and authoritative permission checks out of a LocalScript. If the whole application must run locally, keep its decisions cosmetic or otherwise safe for a player to change.
+
+The supplied review reports a successful reconstruction of a v4 benchmark. The earlier report described an untested decoder. Those two outcomes alone do not measure a change in resistance between builds. The tests in this repository check semantics, data elimination, corruption handling, and execution costs. They do not measure the time to reconstruct a script.
+
+## What leaves the compiler
+
+The official lexer still handles comments and Luau directives. The additional AST pass uses local binding identity to find private records. It skips tables that are returned, passed to another function, aliased, iterated, used as a method receiver or indexed dynamically. A local with a matching spelling in another scope has its own classification.
+
+Small records with distinct, literal initializers and no captured references can become local variables. This lets Luau fold constant expressions. Other eligible records use numeric slots, including records shared by nested closures. The compiler retries the original input if lowering triggers a Luau compiler diagnostic. A private key that is also a UI label or other visible value can still appear in the program.
+
+The translator builds instructions with separate operands, auxiliary data and target labels. It follows both edges of conditionals and retains calls and their possible effects. It removes unreachable instructions, unused child functions and unreferenced constants. After compaction it recalculates field widths and branch offsets. Only handlers and candidate pairs needed by the surviving code are emitted. The generated verifier and interpreter use the assembler's assigned opcode values directly.
+
+For a small example, the default compiler can reduce the following private settings and calculation to the result `73`. The test checks that no constant pool entries remain.
+
+```luau
+local config = {factor = 7, offset = 3, note = "unused", active = true}
+if config.active then return config.factor * 10 + config.offset end
+return 0
+```
+
+Returning `config` itself would expose the keys and values to the caller. The optimization deliberately skips that case.
+
+## Status of the 29 review items
+
+| Items | What v5 does | Remaining limit |
+| --- | --- | --- |
+| 01–02, 07–08 | Keeps the existing reversible byte and string encoding. Short strings are resolved on demand and cached per call. | Values required on the client can be recovered. No confidentiality claim is made for the encoding. |
+| 03–04 | Uses a single bounded binary literal and a Luau buffer. Checks the full program before the first application instruction. | Startup still processes the whole payload. The VM must retain executable instructions. |
+| 05–06 | Emits only used handlers and dispatches on the assigned byte directly. No separate opcode lookup table is shipped. | Handler behavior is observable. |
+| 09 | Prunes unused constants and functions and lowers eligible private records. | Live metadata, required strings, constants and control flow remain available to the program. |
+| 10–12 | Treats paired instructions as a speed optimization. Removes the unused timer and deterministic decoy path. | Different build IDs, local names and opcode assignments do not prove stronger protection. |
+| 13 | Fails closed on payload checksum errors. Optional detached signatures authenticate an exact release during a trusted publishing step. | Client-side checks cannot establish publisher identity if the client controls the verifier. |
+| 14–17 | Replaces redundant header tests, dead state and periodic spot checks with exact header checks, complete structural validation and frozen instruction storage. | The verifier checks the issued program's structure. A modified interpreter is outside that guarantee. |
+| 18 | Freezes program tables, function metadata, code, constant pools, child lists and operand arrays. Keeps mutable execution state separate. | User values, live captures, cache counters and the runtime remain mutable. |
+| 19–22 | Verifies every read against the remaining bytes, requires exact consumption, enforces aggregate limits, and rejects unknown tags and invalid values. | Roblox and the device can impose smaller limits. |
+| 23–25 | Checks opcodes, register and constant ranges, field types, branch destinations, child links and capture counts before dispatch. Emits errors with a build ID and word offset when available. | Structural checks cannot prove application correctness or make untrusted code safe to execute. |
+| 26, 28 | Marks instruction starts and branch targets. Pairing skips inline data and never crosses a jump destination. Tests exercise immediate, adaptive and disabled caching. | Only adaptive caching is used in released scripts. Coverage is finite. |
+| 27 | Counts both instructions in each pair. Reports exhaustion of the 50 million instruction allowance per invocation. | Nested calls, future callbacks and native API work have separate costs. This is no global CPU or frame-time guarantee. |
+| 29 | Removes dead payload data and unused handlers. Uses compact key operands where possible. | Even a tiny script needs the loader, verification and runtime support. |
+
+## Compatibility and limits
+
+Previously generated files include their own VM and keep running independently. The v5 loader accepts its own format only. Regenerate from the original source. Keep a private original for debugging and compare against it in Studio.
+
+| Resource | Maximum |
+| --- | ---: |
+| Serialized VM payload | 8 MiB |
+| Functions including the root | 512 |
+| Instruction and auxiliary words | 500,000 total, 250,000 per function |
+| Constants | 100,000 total, 10,000 per function |
+| String data | 4 MiB total, 100,000 bytes per string |
+| Cached words | 4,096 total, 1,024 per function |
+| Cached strings | 64 values up to 64 bytes per active call |
+
+The output requires `buffer` and `table.freeze`. Error locations refer to the generated file. Exact stack depth, environment manipulation and garbage collection can differ from ordinary Luau. A suspended call can keep its short-string cache alive. Test the real toggle and inspect frame times on the target device.
+
+## Optional offline release verification
+
+This step is for a publisher who needs to detect a changed or substituted file before importing it. It does not change the generated script or require Node on Roblox or Render. Skip it if you only need the standalone output.
+
+Use a private Ed25519 key stored outside the repository and distribute the matching public key through a trusted channel. With Node 18+ and OpenSSL installed, the following example creates a fresh key pair in a new local directory. Use a new release ID for each release and keep the signing key private.
+
+```sh
+umask 077
+keydir=$(mktemp -d "$HOME/flyx-keys.XXXXXXXX")
+openssl genpkey -algorithm Ed25519 -out "$keydir/private.pem"
+openssl pkey -in "$keydir/private.pem" -pubout -out "$keydir/public.pem"
+node tools/release.mjs sign build/output.luau release-001 "$keydir/private.pem"
+node tools/release.mjs verify build/output.luau release-001 "$keydir/public.pem"
+```
+
+Signing creates `build/output.luau.sig` and refuses to overwrite it. The signature binds the release ID, byte count and SHA-256 digest with a fixed format identifier. Verify the exact bytes with an independently known release ID and public key before publishing. Copying through an editor or changing line endings can change the bytes. A signature does not prevent copying, protect a leaked key or enforce a decision inside a LocalScript.
+
+See the [test instructions](../tests/README.md) for the build and comparison procedure.

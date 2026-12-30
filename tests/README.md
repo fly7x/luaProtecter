@@ -4,11 +4,13 @@ Build from the project root with the pinned Luau submodule checked out.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-cmake --build build --target luaProtecter comment_tests runtime_tests -j2
+cmake --build build --target luaProtecter comment_tests runtime_tests verification_tests -j2
 ctest --test-dir build --output-on-failure
 ```
 
 The comment test covers lexer regressions. The VM test runs the original Luau program and generated Mode 1 and Mode 2 programs in fresh sandboxed Luau states. It checks return values as well as assertions so an early loader exit fails. Fixtures exercise 100 table literals, more than 255 distinct keys, binary strings, jumps into a loop tail, and closures sharing the same instructions. Three seeds check that the output changes and that the test marker is absent from the emitted source. These checks do not measure resistance to reverse engineering.
+
+The verification test builds valid programs and malformed fixtures using the same serializer. It exercises every shortened prefix of a small program, bad lengths, invalid tags, branch and capture boundaries, the execution budget, cache transitions, long jumps, and elimination of private settings. It requires either a numeric return marker or a specific diagnostic. The release signing test runs when Node is installed and uses ephemeral Ed25519 keys in a temporary directory.
 
 ## Comparing performance
 
@@ -36,8 +38,8 @@ The monitor reports 10 seconds off, a 5-second transition, and 10 seconds on. Co
 
 ## Scope
 
-The bundled VM uses internal instruction format 4. Existing generated scripts include their own interpreter. The browser API, default mode and Hybrid path are unchanged. The VM caches up to 64 strings of at most 64 bytes per active function call. A suspended call may retain its cache until it finishes. Keep credentials and authoritative decisions on the server.
+The bundled VM uses [internal instruction format 5](../docs/vm-v5.md). Existing generated scripts include their own interpreter. The browser API keeps the same inputs and outputs. Responses use `Cache-Control: no-store`. Mode 2 stays the default and Hybrid is unchanged. The VM caches up to 64 strings of at most 64 bytes per active function call. A suspended call may retain its cache until it finishes. Keep credentials and authoritative decisions out of LocalScripts.
 
-Frequently executed functions can reuse frozen numeric operands and run common instruction pairs together. The operand cache holds at most 4,096 instruction words per generated script, with five numeric slots per word plus table overhead. It applies to functions of up to 1,024 words. Larger functions and functions that do not fit in the remaining budget keep the regular interpreter. Both paths count individual instructions for the watchdog and integrity checks.
+Frequently executed functions can reuse frozen numeric operands and run common instruction pairs together. The operand cache holds at most 4,096 instruction words per generated script, with five numeric slots per word plus table overhead. It applies to functions of up to 1,024 words. Larger functions and functions that do not fit in the remaining budget keep the regular interpreter. Both paths count individual instructions for the per-call limit. The loader verifies the whole program before execution.
 
 Exact source locations, stack limits, environment manipulation and weak-table collection timing can differ from plain Luau. Passing these tests does not establish full engine compatibility.

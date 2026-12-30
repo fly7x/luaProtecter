@@ -265,6 +265,8 @@ void handleClient(int clientFd) {
     std::stringstream resp;
     resp << "HTTP/1.1 " << status << (status == 200 ? " OK" : " Error") << "\r\n";
     resp << "Content-Type: " << contentType << "\r\n";
+    if (path == "/api/obfuscate")
+        resp << "Cache-Control: no-store\r\n";
     resp << "Content-Length: " << response.size() << "\r\n";
     resp << "Access-Control-Allow-Origin: *\r\n";
     resp << "Access-Control-Allow-Headers: Content-Type\r\n";
@@ -290,8 +292,11 @@ int main(int argc, char* argv[]) {
                            std::istreambuf_iterator<char>());
         try {
             Transformer transformer;
-            std::ofstream out(outputFile);
-            out << transformer.protect(source, optsFromMode(mode));
+            // Preserve the last usable output when validation rejects a build.
+            std::string generated = transformer.protect(source, optsFromMode(mode));
+            std::ofstream out(outputFile, std::ios::binary);
+            if (!(out << generated) || !out.flush())
+                throw std::runtime_error("cannot write " + outputFile);
             std::cout << "ok mode=" << toLower(mode) << " -> " << outputFile << std::endl;
         } catch (const std::exception& e) {
             std::cerr << e.what() << std::endl;

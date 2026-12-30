@@ -207,5 +207,5 @@ std::string Transformer::protect(const std::string& source, const Options& optio
     vopts.dense = true;
 
     Protect::Virtualizer virtualizer(seed);
-    return virtualizer.emitVirtualizedScript(sealed, vopts);
+    return virtualizer.emitVirtualizedScript(sealed, vopts, &translated.usage);
 }

@@ -12,7 +12,12 @@ constexpr uint32_t LPR2_MAGIC = 0x3252504Cu; // 'LPR2' LE
 
 // The instruction encoding is private to each generated script. The outer
 // envelope stays unchanged; the bundled interpreter checks this inner version.
-constexpr uint8_t VM_VERSION = 4;
+constexpr uint8_t VM_VERSION = 5;
+// Aggregate limits also bound the temporary tables in the LocalScript.
+constexpr size_t MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
+constexpr size_t MAX_TOTAL_WORDS = 500000;
+constexpr size_t MAX_TOTAL_CONSTANTS = 100000;
+constexpr size_t MAX_TOTAL_STRING_BYTES = 4 * 1024 * 1024;
 constexpr size_t MAX_PROTOS = 512;
 constexpr size_t MAX_WORDS = 250000;
 constexpr size_t MAX_CONSTANTS = 10000;

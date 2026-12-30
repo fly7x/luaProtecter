@@ -33,14 +33,14 @@
     <div>
       <div class="hero-kicker"><span class="dot"></span>Compiles onto a private VM, not just renamed text</div>
       <h1>Ship your <span class="grad-text">Lua</span>,<br>not your <span class="grad-text">source</span>.</h1>
-      <p class="lead">Paste a script into FŁY and it comes back running on a virtual machine built just for that build — its own instruction set, its own interpreter, constants locked until the moment they're used.</p>
+      <p class="lead">FŁY compiles your script into bytecode and bundles a Luau interpreter with it. Run the resulting file as a standalone Roblox LocalScript.</p>
       <div class="hero-actions">
         <a class="btn btn-primary" href="/obfuscator">Open obfuscator</a>
         <a class="btn btn-ghost" href="/docs">Read the docs</a>
       </div>
       <div class="hero-stats">
         <div class="stat"><b>1 / 2 / Hybrid</b><span>VM modes</span></div>
-        <div class="stat"><b>Per build</b><span>fresh instruction set</span></div>
+        <div class="stat"><b>Per build</b><span>opcode mapping</span></div>
         <div class="stat"><b>Plain Luau</b><span>no native binaries</span></div>
       </div>
     </div>
@@ -59,8 +59,8 @@
         </div>
       </div>
       <div class="panel-footer">
-        <span>virtualized · constants locked · polymorphic per build</span>
-        <span class="ok">● behavior unchanged</span>
+        <span>virtualized · encoded strings · per-build opcode map</span>
+        <span class="ok">● Luau output</span>
       </div>
     </div>
   </div>
@@ -70,8 +70,8 @@
   <div class="container">
     <div class="section-head">
       <div class="eyebrow">What happens on protect</div>
-      <h2>Four stages, every time</h2>
-      <p>None of these are optional and none are decoration — every script that goes through FŁY passes through all four, in order.</p>
+      <h2>Inside the VM pipeline</h2>
+      <p>Modes 1 and 2 use these four stages. Test each build in Studio before publishing.</p>
     </div>
     <div class="steps">
       <div class="step">
@@ -82,17 +82,17 @@
       <div class="step">
         <div class="step-num">02</div>
         <h3>Mutate</h3>
-        <p>The opcode map, local names, and dispatch keys change on every build, so two protected files never share a byte-for-byte structure.</p>
+        <p>The compiler removes unused instructions and constants, then assigns an opcode map for each build.</p>
       </div>
       <div class="step">
         <div class="step-num">03</div>
-        <h3>Lock constants</h3>
-        <p>Strings and numbers leave the output encoded. The VM reconstructs each one only at the moment it's actually needed.</p>
+        <h3>Encode constants</h3>
+        <p>The VM reads numbers at startup and decodes strings on demand. Keep secrets out of client code.</p>
       </div>
       <div class="step">
         <div class="step-num">04</div>
         <h3>Integrity</h3>
-        <p>A payload check and a small anti-debug probe run before the dispatch loop starts, ahead of your script's own code.</p>
+        <p>The loader checks the payload and validates instructions, branches and closures before running your code.</p>
       </div>
     </div>
   </div>

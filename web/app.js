@@ -16,9 +16,9 @@ function updateHint() {
     if (m === "hybrid") {
         modeHint.textContent = "mode: hybrid · encrypted payload · loadstring · POST /api/obfuscate";
     } else if (m === "1") {
-        modeHint.textContent = "mode: 1-VM · single interpreter · private ISA · POST /api/obfuscate";
+        modeHint.textContent = "mode: 1 · single interpreter · verified bytecode · POST /api/obfuscate";
     } else {
-        modeHint.textContent = "mode: 2-VM · outer+inner nested · private ISA · POST /api/obfuscate";
+        modeHint.textContent = "mode: 2 · VM with entry wrapper · verified bytecode · POST /api/obfuscate";
     }
 }
 
@@ -38,6 +38,8 @@ if (source) {
         try {
             const res = await fetch("/api/obfuscate", {
                 method: "POST",
+                cache: "no-store",
+                redirect: "error",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ code: source.value, mode: mode })
             });
@@ -50,7 +52,7 @@ if (source) {
             }
             if (!data.success) throw new Error(data.error || "Protect failed");
             output.value = data.code;
-            setStatus("Done [" + (data.mode || mode) + "] — " + data.code.length + " bytes", "done");
+            setStatus("Done [" + (data.mode || mode) + "] — " + new TextEncoder().encode(data.code).length + " bytes", "done");
         } catch (e) {
             setStatus(String(e.message || e), "error");
         }

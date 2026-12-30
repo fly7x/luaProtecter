@@ -1,4 +1,5 @@
 #include "translator.hpp"
+#include "program.hpp"
 #include "isa.hpp"
 #include "Luau/Bytecode.h"
 #include "Luau/BytecodeUtils.h"
@@ -14,7 +15,8 @@
 
 #include <algorithm>
 #include <cstring>
-#include <cstdio>
+#include <optional>
+#include <memory>
 #include <functional>
 #include <sstream>
 #include <unordered_map>
@@ -23,24 +25,13 @@
 using Protect::Op;
 using Protect::FlyProto;
 using Protect::FlyConstant;
-using Protect::packABC;
-using Protect::packAD;
 using Protect::sealInsn;
 using Protect::sealStringBytes;
 using Protect::makeOpcodeMap;
 using Protect::FLY_MAGIC;
-using Protect::mix32;
-
-static uint8_t insnOp(uint32_t w) { return uint8_t(w & 255u); }
-static uint8_t insnA(uint32_t w) { return uint8_t((w >> 8) & 255u); }
 
 Translator::Translator(uint32_t seed)
     : seed_(seed ? seed : 0xA341316Cu), map_(makeOpcodeMap(seed_)) {}
-
-uint8_t Translator::Reader::u8() { return 0; }
-uint32_t Translator::Reader::u32() { return 0; }
-uint32_t Translator::Reader::varint() { return 0; }
-std::string Translator::Reader::bytes(uint32_t) { return {}; }
 
 static FlyConstant convertConstRaw(int tt, const Value& v) {
     FlyConstant c;
@@ -65,9 +56,9 @@ static FlyConstant convertConst(const TValue* o) {
     return convertConstRaw(ttype(o), o->value);
 }
 
-static uint32_t resolveDupChild(Proto* parent, int constIndex) {
+static std::optional<uint32_t> resolveDupChild(Proto* parent, int constIndex) {
     if (!parent || constIndex < 0 || constIndex >= parent->sizek)
-        return 0;
+        return std::nullopt;
     const TValue* o = &parent->k[constIndex];
     if (ttisfunction(o)) {
         Closure* cl = clvalue(o);
@@ -78,37 +69,24 @@ static uint32_t resolveDupChild(Proto* parent, int constIndex) {
             }
         }
     }
-    if (constIndex >= 0 && constIndex < parent->sizep)
-        return uint32_t(constIndex);
-    return 0;
+    return std::nullopt;
 }
 
 bool Translator::remapFunction(const std::vector<uint32_t>& luauCode,
                                FlyProto& proto,
                                std::string& err,
-                               Proto* luauProto) const {
-    auto mop = [&](Op o) { return map_[static_cast<size_t>(o)]; };
-    struct Jump {
-        size_t patchIndex;
-        int oldTarget;
-        bool absolute = false;
+                               Proto* luauProto, Protect::ProgramUsage* usage) const {
+    std::vector<Protect::Instruction> instructions;
+    std::vector<size_t> oldToNew(luauCode.size(), size_t(-1));
+    auto emitABC = [&](Op op, uint8_t a, uint8_t b, uint8_t c) {
+        instructions.push_back({op, a, b, c, {}, {}});
     };
-    std::vector<size_t> oldToNew(luauCode.size() + 1, 0);
-    std::vector<Jump> jumps;
-
-    auto emitABC = [&](Op o, uint8_t a, uint8_t b, uint8_t c) {
-        proto.code.push_back(packABC(mop(o), a, b, c));
+    auto emitJump = [&](Op op, uint8_t a, int target) {
+        instructions.push_back({op, a, 0, 0, {}, target});
     };
-    auto emitJump = [&](Op o, uint8_t a, int oldTarget) {
-        jumps.push_back({proto.code.size(), oldTarget});
-        proto.code.push_back(packAD(mop(o), a, 0));
-    };
-    auto emitK = [&](uint32_t idx) { proto.code.push_back(idx | 0x80000000u); };
-
-    // Luau uses a 16-bit constant id for LOADK. The runtime accepts at
-    // most 10,000 constants per prototype, so this also covers LOADKX.
+    auto emitK = [&](uint32_t idx) { instructions.back().aux = idx | 0x80000000u; };
     auto emitAD = [&](Op op, uint8_t a, uint32_t idx) {
-        proto.code.push_back(packAD(mop(op), a, int16_t(idx)));
+        instructions.push_back({op, a, idx, 0, {}, {}});
     };
     auto emitField = [&](Op op, uint8_t a, uint8_t b, uint32_t idx) {
         if (idx < 255) {
@@ -119,9 +97,7 @@ bool Translator::remapFunction(const std::vector<uint32_t>& luauCode,
         }
     };
     auto emitCompare = [&](Op op, uint8_t a, uint8_t b, bool invert, int target) {
-        emitABC(op, a, b, invert);
-        jumps.push_back({proto.code.size(), target, true});
-        proto.code.push_back(0);
+        instructions.push_back({op, a, b, uint32_t(invert), 0u, target});
     };
 
     // DUPTABLE templates can repeat hundreds of times in UI code. Intern
@@ -171,7 +147,11 @@ bool Translator::remapFunction(const std::vector<uint32_t>& luauCode,
             } else {
                 uint32_t v = constantId(convertConst(val));
                 emitABC(Op::INITFIELD, dest, 0, 0);
-                proto.code.push_back(k | (v << 16));
+                if (k > 65535 || v > 65535) {
+                    err = "table template exceeds constant index range";
+                    return;
+                }
+                instructions.back().aux = k | (v << 16);
             }
         };
         for (int i = 0; i < h->sizearray; ++i) {
@@ -191,7 +171,7 @@ bool Translator::remapFunction(const std::vector<uint32_t>& luauCode,
 
     size_t pc = 0;
     while (pc < luauCode.size()) {
-        oldToNew[pc] = proto.code.size();
+        oldToNew[pc] = instructions.size();
         uint32_t insn = luauCode[pc];
         uint8_t op = uint8_t(LUAU_INSN_OP(insn));
         uint8_t A = uint8_t(LUAU_INSN_A(insn));
@@ -252,7 +232,7 @@ bool Translator::remapFunction(const std::vector<uint32_t>& luauCode,
                 emitJump(Op::JMP, 0, nextOld + int(C));
             break;
         case LOP_LOADN:
-            proto.code.push_back(packAD(mop(Op::LOADN), A, D));
+            emitABC(Op::LOADN, A, B, C);
             break;
         case LOP_LOADK:
             emitAD(Op::LOADK, A, uint32_t(D));
@@ -325,13 +305,17 @@ bool Translator::remapFunction(const std::vector<uint32_t>& luauCode,
                 if (ttistable(kv))
                     tmpl = hvalue(kv);
             }
+            if (!tmpl) {
+                err = "invalid table template";
+                return false;
+            }
             emitConstTable(tmpl, A, firstTemp);
             if (!err.empty()) return false;
             break;
         }
         case LOP_SETLIST:
             emitABC(Op::SETLIST, A, B, C);
-            proto.code.push_back(aux == 0 ? 1u : aux);
+            instructions.back().aux = aux == 0 ? 1u : aux;
             break;
 
         case LOP_ADD: emitABC(Op::ADD, A, B, C); break;
@@ -409,7 +393,7 @@ bool Translator::remapFunction(const std::vector<uint32_t>& luauCode,
 
         case LOP_FORGLOOP:
             emitJump(Op::FORGLOOP, A, auxJumpBase + D);
-            proto.code.push_back(aux & 255u); // exact number of loop variables
+            instructions.back().aux = aux & 255u; // exact number of loop variables
             break;
 
         case LOP_FORGPREP_INEXT:
@@ -427,7 +411,7 @@ bool Translator::remapFunction(const std::vector<uint32_t>& luauCode,
             emitJump(LUAU_INSN_AUX_NOT(aux) ? Op::JNEK : Op::JEQK, A, auxJumpBase + D);
             if (op == LOP_JUMPXEQKNIL || op == LOP_JUMPXEQKB) {
                 // Non-reference AUX values denote nil (0), false (1), true (2).
-                proto.code.push_back(op == LOP_JUMPXEQKNIL ? 0u : 1u + LUAU_INSN_AUX_KB(aux));
+                instructions.back().aux = op == LOP_JUMPXEQKNIL ? 0u : 1u + LUAU_INSN_AUX_KB(aux);
             } else {
                 emitK(LUAU_INSN_AUX_KV(aux));
             }
@@ -454,12 +438,16 @@ bool Translator::remapFunction(const std::vector<uint32_t>& luauCode,
 
         case LOP_NEWCLOSURE:
             emitABC(Op::CLOSURE, A, 0, 0);
-            proto.code.push_back(uint32_t(int32_t(D)));
+            instructions.back().aux = uint32_t(int32_t(D));
             break;
         case LOP_DUPCLOSURE: {
-            uint32_t childIndex = resolveDupChild(luauProto, int(D));
+            auto childIndex = resolveDupChild(luauProto, int(D));
+            if (!childIndex) {
+                err = "invalid closure template";
+                return false;
+            }
             emitABC(Op::CLOSURE, A, 0, 0);
-            proto.code.push_back(childIndex);
+            instructions.back().aux = *childIndex;
             break;
         }
 
@@ -476,49 +464,28 @@ bool Translator::remapFunction(const std::vector<uint32_t>& luauCode,
         }
         pc += size_t(len);
     }
-    oldToNew[luauCode.size()] = proto.code.size();
-
-    for (const Jump& j : jumps) {
-        int t = j.oldTarget;
-        size_t target = (t < 0) ? 0
-                                : (t >= int(oldToNew.size()) ? proto.code.size()
-                                                             : oldToNew[size_t(t)]);
-        if (j.absolute) {
-            proto.code[j.patchIndex] = uint32_t(target + 1); // 1-based Luau PC
-            continue;
-        }
-        int32_t rel = int32_t(target) - int32_t(j.patchIndex + 1);
-        uint32_t word = proto.code[j.patchIndex];
-        if (rel < -32768 || rel > 32767) {
-            // Never silently truncate a translated jump into a different block.
-            if (insnOp(word) != mop(Op::JMP) || rel < -8388608 || rel > 8388607) {
-                err = "translated jump offset exceeds instruction range";
-                return false;
-            }
-            proto.code[j.patchIndex] = mop(Op::JMPX) | (uint32_t(rel) << 8);
-            continue;
-        }
-        proto.code[j.patchIndex] = packAD(insnOp(word), insnA(word), int16_t(rel));
-    }
-    return true;
+    return Protect::finalizeProgram(instructions, oldToNew, map_, proto, err, usage);
 }
 
 bool Translator::remapPublic(const std::vector<uint32_t>& code, FlyProto& proto, std::string& err) const {
     return remapFunction(code, proto, err, nullptr);
 }
 
-bool Translator::remapPublic(const std::vector<uint32_t>& code, FlyProto& proto, std::string& err, Proto* luauProto) const {
-    return remapFunction(code, proto, err, luauProto);
+bool Translator::remapPublic(const std::vector<uint32_t>& code, FlyProto& proto, std::string& err, Proto* luauProto, Protect::ProgramUsage* usage) const {
+    return remapFunction(code, proto, err, luauProto, usage);
 }
 
-static uint32_t pullProto(const Translator* self, Proto* p, std::vector<FlyProto>& out, std::string& err) {
-    std::vector<uint32_t> kids;
-    for (int i = 0; i < p->sizep; ++i) {
-        uint32_t id = pullProto(self, p->p[i], out, err);
-        if (!err.empty()) return 0;
-        kids.push_back(id);
-    }
-    if (out.size() >= Protect::MAX_PROTOS) {
+struct ProgramBudget {
+    Protect::ProgramUsage& usage;
+    size_t functions = 0;
+    size_t words = 0;
+    size_t constants = 0;
+    size_t strings = 0;
+};
+
+static uint32_t pullProto(const Translator* self, Proto* p, std::vector<FlyProto>& out,
+                          ProgramBudget& budget, std::string& err) {
+    if (++budget.functions > Protect::MAX_PROTOS) {
         err = "too many functions for the generated VM";
         return 0;
     }
@@ -527,26 +494,36 @@ static uint32_t pullProto(const Translator* self, Proto* p, std::vector<FlyProto
     dst.numparams = p->numparams;
     dst.nups = p->nups;
     dst.isvararg = p->is_vararg ? 1 : 0;
-    dst.childProtos = kids;
+    for (int i = 0; i < p->sizep; ++i)
+        dst.childProtos.push_back(uint32_t(i));
     for (int i = 0; i < p->sizek; ++i)
         dst.constants.push_back(convertConst(&p->k[i]));
     std::vector<uint32_t> code;
     code.reserve(size_t(p->sizecode));
     for (int i = 0; i < p->sizecode; ++i)
         code.push_back(uint32_t(p->code[i]));
-    if (!self->remapPublic(code, dst, err, p))
+    if (!self->remapPublic(code, dst, err, p, &budget.usage))
         return 0;
-    // Reject oversized programs here instead of emitting a script that
-    // silently exits at the matching bounds check in its bundled loader.
-    if (dst.constants.size() > Protect::MAX_CONSTANTS)
-        err = "too many constants in a single function";
-    else if (dst.code.empty() || dst.code.size() > Protect::MAX_WORDS)
-        err = "invalid translated function size";
-    else if (std::any_of(dst.constants.begin(), dst.constants.end(), [](const FlyConstant& c) {
-                 return c.s.size() > Protect::MAX_STRING_BYTES;
-             }))
-        err = "string literal exceeds VM length limit";
-    if (!err.empty()) return 0;
+    // Account for live data before descending into more functions.
+    budget.words += dst.code.size();
+    budget.constants += dst.constants.size();
+    for (const auto& c : dst.constants) {
+        if (c.s.size() > Protect::MAX_STRING_BYTES) {
+            err = "string literal exceeds VM length limit";
+            return 0;
+        }
+        budget.strings += c.s.size();
+    }
+    if (budget.words > Protect::MAX_TOTAL_WORDS || budget.constants > Protect::MAX_TOTAL_CONSTANTS ||
+        budget.strings > Protect::MAX_TOTAL_STRING_BYTES) {
+        err = "program exceeds aggregate VM limits";
+        return 0;
+    }
+    // Only visit children referenced by surviving closure instructions.
+    for (uint32_t& child : dst.childProtos) {
+        child = pullProto(self, p->p[child], out, budget, err);
+        if (!err.empty()) return 0;
+    }
     uint32_t id = uint32_t(out.size());
     out.push_back(std::move(dst));
     return id;
@@ -555,12 +532,14 @@ static uint32_t pullProto(const Translator* self, Proto* p, std::vector<FlyProto
 bool Translator::parseLuau(const std::vector<uint8_t>& data,
                            std::vector<FlyProto>& out,
                            uint32_t& mainId,
+                           Protect::ProgramUsage& usage,
                            std::string& err) const {
     if (data.empty()) {
         err = "empty bytecode";
         return false;
     }
-    lua_State* L = luaL_newstate();
+    std::unique_ptr<lua_State, decltype(&lua_close)> state(luaL_newstate(), lua_close);
+    lua_State* L = state.get();
     if (!L) {
         err = "luaL_newstate failed";
         return false;
@@ -570,23 +549,20 @@ bool Translator::parseLuau(const std::vector<uint8_t>& data,
     if (st != 0) {
         const char* msg = lua_tostring(L, -1);
         err = std::string("luau_load failed: ") + (msg ? msg : "?");
-        lua_close(L);
         return false;
     }
     const TValue* fo = L->top - 1;
     if (!ttisfunction(fo)) {
         err = "loaded value is not a function";
-        lua_close(L);
         return false;
     }
     Closure* cl = clvalue(fo);
     if (cl->isC || !cl->l.p) {
         err = "loaded closure has no proto";
-        lua_close(L);
         return false;
     }
-    mainId = pullProto(this, cl->l.p, out, err);
-    lua_close(L);
+    ProgramBudget budget{usage};
+    mainId = pullProto(this, cl->l.p, out, budget, err);
     return err.empty() && !out.empty();
 }
 
@@ -596,9 +572,13 @@ Translator::Result Translator::translate(const Bytecode& luauBlob) const {
         r.error = "empty luau bytecode";
         return r;
     }
-    if (!parseLuau(luauBlob.data(), r.protos, r.mainId, r.error))
+    if (!parseLuau(luauBlob.data(), r.protos, r.mainId, r.usage, r.error))
         return r;
     r.encoded = encodeCustom(r.protos, r.mainId);
+    if (r.encoded.size() > Protect::MAX_PAYLOAD_BYTES) {
+        r.error = "VM payload exceeds byte limit";
+        return r;
+    }
     r.success = true;
     return r;
 }
@@ -621,7 +601,7 @@ Bytecode Translator::encodeCustom(const std::vector<FlyProto>& protos, uint32_t 
         w8(p.maxstack);
         w8(p.numparams);
         w8(p.nups);
-        w8(p.isvararg ? uint8_t(1) : uint8_t(0));
+        w8(p.isvararg);
         w32(uint32_t(p.code.size()));
         for (uint32_t i = 0; i < p.code.size(); ++i)
             w32(sealInsn(p.code[i], seed_, i));

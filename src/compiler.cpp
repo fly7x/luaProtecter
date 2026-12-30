@@ -1,4 +1,5 @@
 #include "compiler.hpp"
+#include "ast_pipeline.hpp"
 #include "luacode.h"
 #include "Luau/Bytecode.h"
 #include <cstring>
@@ -22,8 +23,16 @@ Compiler::Result Compiler::compile(const std::string& source) const {
     options.typeInfoLevel = 0;
     options.coverageLevel = 0;
 
+    const std::string lowered = Protect::lowerPrivateRecords(source);
     size_t bytecodeSize = 0;
-    char* compiled = luau_compile(source.data(), source.size(), &options, &bytecodeSize);
+    char* compiled = luau_compile(lowered.data(), lowered.size(), &options, &bytecodeSize);
+
+    // Scalar replacement can increase the number of locals in a large
+    // function. Retry the original input on compiler limits or a diagnostic.
+    if (lowered != source && (!compiled || !bytecodeSize || compiled[0] == 0)) {
+        std::free(compiled);
+        compiled = luau_compile(source.data(), source.size(), &options, &bytecodeSize);
+    }
 
     if (!compiled || bytecodeSize == 0) {
         result.error = "Luau compile returned nothing";
