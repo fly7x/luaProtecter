@@ -11,6 +11,29 @@
 
 namespace Protect {
 
+namespace {
+// These pairs use the existing instruction bodies. The first must always
+// fall through with no AUX word. The cache skips extended field accesses.
+// The second instruction keeps its own entry, even if it is a jump target.
+struct OpPair {
+    Op first;
+    Op second;
+};
+
+constexpr OpPair pairs[] = {
+    {Op::ADD, Op::FORLOOP}, {Op::ADDK, Op::FORLOOP}, {Op::SUBK, Op::FORLOOP},
+    {Op::SETTABLE, Op::FORLOOP}, {Op::SETTABLEKS, Op::FORLOOP},
+    {Op::GETUPVAL, Op::GETTABLE}, {Op::GETUPVAL, Op::GETTABLEKS}, {Op::GETUPVAL, Op::LOADK},
+    {Op::GETTABLEKS, Op::GETTABLEKS}, {Op::GETTABLEKS, Op::LEN}, {Op::GETTABLEKS, Op::EQ},
+    {Op::MULK, Op::ADDK}, {Op::MUL, Op::ADD}, {Op::ADD, Op::MODK},
+    {Op::MODK, Op::JEQK}, {Op::MODK, Op::JNEK}, {Op::LOADN, Op::LE}, {Op::LOADN, Op::LT},
+    {Op::LOADN, Op::LOADN}, {Op::MOVE, Op::MOVE}, {Op::MOVE, Op::ADDK}, {Op::LOADK, Op::MOVE},
+    {Op::GETIMPORT, Op::LOADK}, {Op::LEN, Op::ADD}, {Op::LOADBOOL, Op::JMP}, {Op::LOADBOOL, Op::LOADN}
+};
+constexpr size_t normalCount = size_t(Op::COUNT);
+constexpr size_t numPairs = sizeof(pairs) / sizeof(pairs[0]);
+} // namespace
+
 Virtualizer::Virtualizer(uint32_t seed) : seed_(seed ? seed : 0xA341316Cu) {}
 
 static void decryptBlock(std::vector<uint8_t>& data, uint32_t seed) {
@@ -316,7 +339,7 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
          "end\n"
          "end\n"
          "end\n"
-         "P[pi]={a=np,c=code,k=K,ch=ch,va=iv~=0,ms=ms,cs=csum,bs=bseed,nk=nk,strings=strings,si=sidx,sv=sval}\n"
+         "P[pi]={a=np,c=code,runs=0,k=K,ch=ch,va=iv~=0,ms=ms,cs=csum,bs=bseed,nk=nk,strings=strings,si=sidx,sv=sval}\n"
          "end\n"
          "local inv={} local isk=" << nIsk << "\n"
          "for i=0,63 do inv[i]=bit32.bxor(" << nQ0 << "[i+1],isk+i*17)-1 end\n"
@@ -324,6 +347,8 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
          "for i=128,191 do inv[i]=bit32.bxor(" << nQ2 << "[i-127],isk+i*17)-1 end\n"
          "for i=192,255 do inv[i]=bit32.bxor(" << nQ3 << "[i-191],isk+i*17)-1 end\n"
       << nQ0 << "," << nQ1 << "," << nQ2 << "," << nQ3 << "=nil,nil,nil,nil\n"
+         // Cache-only indices are outside the 8-bit opcode space.
+         "for i=0," << numPairs - 1 << " do inv[256+i]=" << normalCount << "+i end\n"
          "return P,mainId,inv\n"
          "end\n";
 
@@ -398,17 +423,33 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
          "return nil end,\n"
          "__newindex=function(_,k,v) rawset(G,k,v) pcall(function() if RG1 then RG1[k]=v end end) end})\nend\n";
 
-    o << "local function " << nOpen << "(cell,bs)\n"
-         "if type(cell)~=\"table\" or cell.__s~=1 then return cell end\n"
-         "local bb=cell.b if not bb then return \"\" end\n"
-         "local c=table.create(#bb) local high=bit32.rshift(bs,8)\n"
-         "for j=1,#bb do\n"
-         "local ch=bb[j]\n"
-         "local k1=bit32.band(bs+(j-1)*13,255)\n"
-         "local k2=bit32.band(high+(j-1)*37+91,255)\n"
-         "c[j]=string.char(bit32.band(bit32.bxor(ch,k1,k2),255))\n"
-         "end return table.concat(c)\n"
-         "end\n";
+    // Small field names are common in callbacks. Use one string.char call,
+    // with no scratch table for up to four bytes. Longer strings use the
+    // same byte transform and avoid large variable argument lists.
+    o << "local band,bxor,shift=bit32.band,bit32.bxor,bit32.rshift\n"
+         "local char,concat,unpackBytes=string.char,table.concat,table.unpack\n"
+         "local function " << nOpen << R"luau((cell,bs)
+local bb=cell.b
+local n,high=#bb,shift(bs,8)
+if n==0 then return "" end
+if n<=4 then
+    local a=band(bxor(bb[1],bs,high+91),255)
+    if n==1 then return char(a) end
+    local b=band(bxor(bb[2],bs+13,high+128),255)
+    if n==2 then return char(a,b) end
+    local c=band(bxor(bb[3],bs+26,high+165),255)
+    if n==3 then return char(a,b,c) end
+    return char(a,b,c,band(bxor(bb[4],bs+39,high+202),255))
+end
+local bytes=table.create(n)
+for j=1,n do
+    local byte=band(bxor(bb[j],bs+(j-1)*13,high+(j-1)*37+91),255)
+    bytes[j]=if n<=64 then byte else char(byte)
+end
+if n<=64 then return char(unpackBytes(bytes,1,n)) end
+return concat(bytes)
+end
+)luau";
 
     // Do not replace sealed entries in the prototype. Reuse only short strings
     // in the active call, with a fixed bound even for large constant pools.
@@ -452,6 +493,42 @@ local function okp(t,kind)
     return #o>0 and o or t
 end
 local create,pack,unpackRange,move=table.create,table.pack,table.unpack,table.move
+local freeze=table.freeze
+local remaining=if freeze then 4096 else 0
+local maxCached=1024
+)luau";
+
+    // Cache numeric operands for repeatedly visited prototypes only.
+    // No arguments, live closures, resolved globals or strings are retained.
+    o << "local joins={";
+    for (size_t i = 0; i < numPairs; ++i)
+        o << "[" << int(pairs[i].first) * 256 + int(pairs[i].second) << "]=" << 256 + i << ",";
+    o << "}\n";
+    o << R"luau(local function operands(proto,inv)
+    if proto.ops then return proto.ops end
+    local code=proto.c
+    local size=#code
+    if size>remaining or size>maxCached then return nil end
+    local ids,a,b,c,d=create(size),create(size),create(size),create(size),create(size)
+    for i=1,size do
+        local word=code[i]
+        local hi=word//65536
+        ids[i]=word%256
+        a[i]=word//256%256+1
+        b[i]=hi%256+1
+        c[i]=hi//256+1
+        d[i]=if hi>=32768 then hi-65536 else hi
+    end
+    for i=1,size-1 do
+        if c[i]~=256 then
+            local combined=joins[inv[ids[i]]*256+inv[ids[i+1]]]
+            if combined then ids[i]=combined end
+        end
+    end
+    remaining-=size
+    proto.ops=freeze({freeze(ids),freeze(a),freeze(b),freeze(c),freeze(d)})
+    return proto.ops
+end
 )luau";
 
     // Only open-ended CALL and VARARG produce a dynamic stack top. Fixed
@@ -475,29 +552,48 @@ elseif nparam==3 then reg[1],reg[2],reg[3]=...
 elseif nparam>3 then move({...},1,nparam,1,reg) end
 local keys=if proto.strings then setmetatable({pool=K,bs=bs,n=0},)luau" << nKn << R"luau() else K
 local pc,last,steps,tickchk=1,#code,0,16384
+local ids,aa,bb,cc,dd
+local ops=proto.ops
+if ops then
+    ids,aa,bb,cc,dd=ops[1],ops[2],ops[3],ops[4],ops[5]
+elseif last<=remaining and last<=maxCached then
+    proto.runs+=1
+    tickchk=if proto.runs>=8 then 1 else 256+last*2
+end
 while pc<=last do
     steps+=1
 )luau";
     if (watchdog)
         o << "    if steps>50000000 then return end\n";
     o << R"luau(    if steps==tickchk then
-        tickchk+=16384
-        local si,sv=proto.si,proto.sv
-        for i=1,#si do if code[si[i]]~=sv[i] then return end end
+        if tickchk<16384 then
+            tickchk=16384
+            local cache=operands(proto,inv)
+            if cache then ids,aa,bb,cc,dd=cache[1],cache[2],cache[3],cache[4],cache[5] end
+        else
+            tickchk+=16384
+            local si,sv=proto.si,proto.sv
+            for i=1,#si do if code[si[i]]~=sv[i] then return end end
+        end
     end
-    local inst=code[pc]
+    local op,Ra,Rb,Rc,D
+    if ids then
+        op,Ra,Rb,Rc,D=inv[ids[pc]],aa[pc],bb[pc],cc[pc],dd[pc]
+    else
+        local inst=code[pc]
+        op=inv[inst%256]
+        Ra=inst//256%256+1
+        D=inst//65536
+        Rb=D%256+1
+        Rc=D//256+1
+        if D>=32768 then D-=65536 end
+    end
     pc+=1
-    local op=inv[inst%256]
-    local Ra=inst//256%256+1
-    local D=inst//65536
-    local Rb=D%256+1
-    local Rc=D//256+1
 )luau";
 
-    // All operand words are unsigned 32-bit numbers. The instruction pointer
-    // now denotes the first AUX word (or the following instruction).
-    const char* offset = "(if D>=32768 then D-65536 else D)";
-    std::array<std::ostringstream, size_t(Op::COUNT)> handlers;
+    // D is signed. Constant pool indices fit in its positive range.
+    // pc denotes the first AUX word or the following instruction.
+    std::array<std::ostringstream, normalCount + numPairs> handlers;
     auto branch = [&](Op opcode) -> std::ostream& {
         return handlers[size_t(opcode)];
     };
@@ -510,10 +606,12 @@ while pc<=last do
         local limit,step=reg[Ra],reg[Ra+1]
         local idx=reg[Ra+2]+step
         reg[Ra+2]=idx
-        if (step>0 and idx<=limit) or (step<=0 and idx>=limit) then
-            pc+=)luau" << offset << "\n        end\n";
+        if (if step>0 then idx<=limit else idx>=limit) then
+            pc+=D
+        end
+)luau";
     branch(Op::GETUPVAL) << "local box=refs and refs[Rb] if box then reg[Ra]=uvget(box) else reg[Ra]=ups[Rb] end\n";
-    branch(Op::LOADN) << "reg[Ra]=" << offset << "\n";
+    branch(Op::LOADN) << "reg[Ra]=D\n";
     branch(Op::LOADK) << "reg[Ra]=keys[D+1]\n";
     branch(Op::GETTABLE) << "reg[Ra]=reg[Rb][reg[Rc]]\n";
     branch(Op::SETTABLE) << "reg[Rb][reg[Rc]]=reg[Ra]\n";
@@ -566,13 +664,13 @@ while pc<=last do
     branch(Op::MULK) << "reg[Ra]=reg[Rb]*K[Rc]\n";
     branch(Op::MODK) << "reg[Ra]=reg[Rb]%K[Rc]\n";
     branch(Op::SUBK) << "reg[Ra]=reg[Rb]-K[Rc]\n";
-    branch(Op::JMP) << "pc+=" << offset << "\n";
+    branch(Op::JMP) << "pc+=D\n";
     for (Op op : {Op::JEQK, Op::JNEK}) {
         branch(op) << "local aux=code[pc] local value\n"
             "        if aux>=2147483648 then value=keys[aux-2147483647]\n"
             "        elseif aux~=0 then value=aux==2 end\n"
             "        if reg[Ra]" << (op == Op::JEQK ? "==" : "~=")
-            << "value then pc+=" << offset << " else pc+=1 end\n";
+            << "value then pc+=D else pc+=1 end\n";
     }
     branch(Op::LOADNIL) << "reg[Ra]=nil\n";
     branch(Op::LOADBOOL) << "reg[Ra]=Rb~=1\n";
@@ -590,14 +688,18 @@ while pc<=last do
     branch(Op::UNM) << "reg[Ra]=-reg[Rb]\n";
     branch(Op::NOT) << "reg[Ra]=not reg[Rb]\n";
     branch(Op::LEN) << "reg[Ra]=#reg[Rb]\n";
+    // String allocation may run the collector. Drop a dead destination
+    // before allocating, unless a captured variable or an input aliases it.
     branch(Op::CONCAT) << R"luau(
+        if (Ra<Rb or Ra>Rc) and (not boxes or not boxes[Ra]) then reg[Ra]=nil end
+        if Rc==Rb+1 then reg[Ra]=reg[Rb]..reg[Rc] continue end
         local v=reg[Rc]
         for i=Rc-1,Rb,-1 do v=reg[i]..v end
         reg[Ra]=v
 )luau";
-    branch(Op::JMPIF) << "if reg[Ra] then pc+=" << offset << " end\n";
-    branch(Op::JMPIFNOT) << "if not reg[Ra] then pc+=" << offset << " end\n";
-    branch(Op::JMPX) << "pc+=(inst//256+8388608)%16777216-8388608\n";
+    branch(Op::JMPIF) << "if reg[Ra] then pc+=D end\n";
+    branch(Op::JMPIFNOT) << "if not reg[Ra] then pc+=D end\n";
+    branch(Op::JMPX) << "pc+=(code[pc-1]//256+8388608)%16777216-8388608\n";
     branch(Op::EQ) << "pc=if (reg[Ra]==reg[Rb])==(Rc==1) then code[pc] else pc+1\n";
     branch(Op::LT) << "pc=if (reg[Ra]<reg[Rb])==(Rc==1) then code[pc] else pc+1\n";
     branch(Op::LE) << "pc=if (reg[Ra]<=reg[Rb])==(Rc==1) then code[pc] else pc+1\n";
@@ -626,7 +728,8 @@ while pc<=last do
         local limit,step,idx=tonumber(reg[Ra]),tonumber(reg[Ra+1]),tonumber(reg[Ra+2])
         if not (limit and step and idx) then error("invalid numeric for loop") end
         reg[Ra],reg[Ra+1],reg[Ra+2]=limit,step,idx
-        if not ((step>0 and idx<=limit) or (step<=0 and idx>=limit)) then pc+=)luau" << offset << " end\n";
+        if not (if step>0 then idx<=limit else idx>=limit) then pc+=D end
+)luau";
     branch(Op::FORGPREP) << R"luau(
         local gen=reg[Ra]
         if type(gen)~="function" then
@@ -638,7 +741,8 @@ while pc<=last do
                 reg[Ra],reg[Ra+1],reg[Ra+2]=pairs(gen)
             end
         end
-        pc+=)luau" << offset << "\n";
+        pc+=D
+)luau";
     branch(Op::FORGLOOP) << R"luau(
         local gen,state,idx=reg[Ra],reg[Ra+1],reg[Ra+2]
         local n=code[pc]
@@ -646,7 +750,8 @@ while pc<=last do
         elseif n==1 then reg[Ra+3]=gen(state,idx)
         else move(pack(gen(state,idx)),1,n,Ra+3,reg) end
         local nextIndex=reg[Ra+3]
-        if nextIndex~=nil then reg[Ra+2]=nextIndex pc+=)luau" << offset << " else pc+=1 end\n";
+        if nextIndex~=nil then reg[Ra+2]=nextIndex pc+=D else pc+=1 end
+)luau";
     branch(Op::CLOSEUPVALS) << "if boxes then closeRefs(boxes,Ra) end\n";
     // Install the closure before capturing its own register for recursion.
     branch(Op::CLOSURE) << R"luau(
@@ -683,6 +788,22 @@ while pc<=last do
     branch(Op::EQK) << "if (reg[Ra]==reg[Rb])==(Rc~=1) then pc+=1 end\n";
     branch(Op::JUNK) << "continue\n";
     branch(Op::SUPER_CALLK) << "local ret=reg[Ra](reg[Rb]) if Rc~=1 then reg[Ra]=ret end\n";
+    // Stop between the two instructions at periodic integrity checks or
+    // the watchdog limit. The regular dispatch then handles the next word.
+    for (size_t i = 0; i < numPairs; ++i) {
+        auto& out = handlers[normalCount + i];
+        const auto& pair = pairs[i];
+        out << handlers[size_t(pair.first)].str();
+        out << "if steps+1==tickchk";
+        if (watchdog) out << " or steps==50000000";
+        out << " then continue end steps+=1 ";
+        const auto& body = handlers[size_t(pair.second)].str();
+        if (body.find("Ra") != std::string::npos) out << "Ra=aa[pc] ";
+        if (body.find("Rb") != std::string::npos) out << "Rb=bb[pc] ";
+        if (body.find("Rc") != std::string::npos) out << "Rc=cc[pc] ";
+        if (body.find("D") != std::string::npos) out << "D=dd[pc] ";
+        out << "pc+=1 " << body;
+    }
     // Bound the length of the comparison chain for less common operations.
     // This tree is generated once in C++; there is no Luau handler allocation.
     auto dispatch = [&](auto&& self, size_t first, size_t last) -> void {

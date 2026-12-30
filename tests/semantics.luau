@@ -117,4 +117,45 @@ local floor = math.floor
 assert(floor(math.clamp(3.5, 1, 5)) == 3 and string.sub("abcdef", 2, 4) == "bcd", "builtins")
 local text = "a\0b"
 assert(#text == 3 and string.byte(text, 2) == 0 and `ok:{n}` == "ok:4525", "strings")
+
+-- Exercise hot and cold invocations of a shared prototype. Separate closures
+-- must never share arguments, registers or upvalues through cached operands.
+local function makeReader(base)
+    local delta = 0
+    return function(row, n)
+        delta += 1
+        local amount = row.x * 3 + row.y
+        if amount > 8 and n % 2 == 0 then amount += delta else amount -= delta end
+        return base + amount
+    end
+end
+local callbacks = {makeReader(100), makeReader(200)}
+for j=1,60 do
+    local row = {x=j, y=j+1}
+    local expected = j*4+1
+    if j > 1 and j%2 == 0 then expected += j else expected -= j end
+    assert(callbacks[1](row,j) == 100+expected and callbacks[2](row,j) == 200+expected, "callback state")
+end
+
+local function batch(start)
+    local total = 0
+    for i=start, 12000 do
+        if i%3 ~= 0 then total += i end
+    end
+    return total
+end
+assert(batch(1) == 48000000 and batch(2) == 47999999, "jumps into loop tail")
+
+-- A metamethod may observe a live destination during concatenation.
+local message = "before"
+local function read() return message end
+local observed = setmetatable({}, {__concat=function(_,suffix) return read() .. suffix end})
+for i=1,12 do
+    message = observed .. "!"
+end
+assert(message == "before" .. string.rep("!",12), "concatenation overwrote a live capture")
+
+local nanCount = 0
+for _ = 2, 1, 0/0 do nanCount += 1 end
+assert(nanCount == 1, "numeric loop with NaN step")
 return "vm-test-marker-8d9c21", nil, false

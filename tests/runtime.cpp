@@ -74,6 +74,46 @@ void checkLargeFunction() {
     )luau");
 }
 
+void checkHotFunction() {
+    // Ensure a hot loop uses extended field indices. AUX data must never
+    // be treated as the second instruction of a pair, regardless of seed.
+    std::string source = "local keys = {";
+    for (int i = 1; i <= 270; ++i)
+        source += "'key" + std::to_string(i) + "',";
+    check(source + R"luau(}
+        local row = {first = 3, second = 8}
+        local sum = 0
+        for i = 1, 2400 do
+            row.first = i
+            sum += row.first + row.second
+        end
+        assert(sum == 2900400 and keys[270] == 'key270', "extended index in hot loop")
+        return "vm-test-marker-8d9c21", nil, false
+    )luau");
+}
+
+void checkStrings() {
+    // Cover one-call string construction and the bounded unpack fallback.
+    // Expected bytes are computed independently inside the running program.
+    std::string source = "local strings = {";
+    for (int length : {0, 1, 2, 3, 4, 5, 63, 64, 65, 256, 4097}) {
+        source += "{" + std::to_string(length) + ", '";
+        for (int i = 0; i < length; ++i)
+            source += "\\" + std::to_string((i * 53 + length) % 256);
+        source += "'},";
+    }
+    check(source + R"luau(}
+        for _, pair in ipairs(strings) do
+            local n, s = pair[1], pair[2]
+            assert(#s == n, "literal length")
+            for i=1,n do
+                assert(string.byte(s, i) == ((i-1)*53+n)%256, "literal byte")
+            end
+        end
+        return "vm-test-marker-8d9c21", nil, false
+    )luau");
+}
+
 void checkRejected(const std::string& source, const std::string& expected) {
     try {
         Transformer(1).protect(source);
@@ -95,6 +135,8 @@ int main(int argc, char** argv) {
         check("--!optimize 0\n" + source);
         check("--!optimize 1\n" + source);
         checkLargeFunction();
+        checkHotFunction();
+        checkStrings();
         // A forwarding frame per interpreted call used to exceed the native
         // stack on a depth that the direct Luau program supports.
         Transformer::Options mode2;
