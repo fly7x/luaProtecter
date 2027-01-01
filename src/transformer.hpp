@@ -7,8 +7,6 @@ class Transformer {
 public:
     struct Options {
         bool removeComments = true;
-        // Reserved legacy options retained for C++ callers. The VM always
-        // validates the program and uses script-local global bindings.
         bool encodeStrings = false;
         bool encodeNumbers = false;
         bool decoys = false;
@@ -16,7 +14,7 @@ public:
         bool polymorphic = true;
         bool virtualize = true;
         bool wholeScriptEncrypt = false; // hybrid path
-        int vmHeads = 2;                 // 1 = compact, 2 = full interpreter
+        int vmHeads = 2;                 // 1 = single, 2 = outer shell
         bool strictEnv = true;
         bool safeParse = true;
         uint64_t seed = 0;

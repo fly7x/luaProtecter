@@ -1,32 +1,47 @@
-# Luau runtime checks
+# October VM rollback and Luau tests
 
-Build from the project root with the pinned Luau submodule checked out.
+The generated interpreter, translator, instruction set, bytecode and obfuscator match [82dbbf3](https://github.com/fly7x/luaProtecter/commit/82dbbf33e15a9decb13786e0de0b6f78c3a6dd06). Both modes include the same interpreter. Mode 2 adds an entry wrapper and remains the default. Hybrid still needs dynamic loading.
+
+The rollback retains the official Luau lexer, compiler error messages, build size checks, HTTP request handling, browser cancellation and optional offline release signing. The VM path ignores `--!optimize` and `--!native` comments as October did. Passing these through to the compiler could break the scoring script. It preserves `--!strict`, string contents and token boundaries. The public API still chooses a new seed for each request.
+
+## Test results
+
+Build with the pinned Luau submodule. The full test run includes the known differences below and returns a nonzero status.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-cmake --build build --target luaProtecter comment_tests runtime_tests verification_tests differential_tests http_tests profile_vm -j2
+cmake --build build --target luaProtecter comment_tests runtime_tests differential_tests http_tests profile_vm -j2
 ctest --test-dir build --output-on-failure
 ```
 
-The comment test covers lexer regressions. The VM test runs the original Luau program and generated Mode 1 and Mode 2 programs in fresh sandboxed Luau states. It checks return values as well as assertions so an early loader exit fails. Fixtures exercise 100 table literals, more than 255 distinct keys, binary strings, jumps into a loop tail, and closures sharing the same instructions. Three seeds check that the output changes and that the test marker is absent from the emitted source. These checks do not measure resistance to reverse engineering.
+Nine checks passed and seven failed in the full local Release run with Node installed. Use `ctest --test-dir build -L v5_compatibility --output-on-failure` to see the seven comparisons separately. All seven failed at the same first assertion or error when linked against an independent build of October. The first failure can prevent later assertions in the same test from running.
 
-The verification test builds valid programs and malformed fixtures using the same serializer. It exercises every shortened prefix of a small program, bad lengths, invalid tags, branch and capture boundaries, the execution budget, cache transitions, long jumps, and elimination of private settings. It requires either a numeric return marker or a specific diagnostic. The release signing test runs when Node is installed and uses ephemeral Ed25519 keys in a temporary directory.
+| Check | Observed behavior on October and the rollback |
+| --- | --- |
+| `vm_semantics`, `diff_semantics` | A call with nil values returned the wrong variable argument count. |
+| `vm_large` | A table literal produced incorrect fields in a function with many constants. |
+| `vm_recursion` | The VM exhausted the stack during 10,000 recursive calls. |
+| `diff_edge_cases` | The combined fixture raised an assertion. The specific source assertion remains unidentified. |
+| `diff_constructors` | A simulated sequence constructor received a different argument table. |
+| `diff_environment` | The loader accessed the simulated host at startup. The October VM can also read and write host globals. |
 
-The differential test runs four fixtures in fresh sandboxed Luau states. It checks the complete scoring transcript and compares printed output and scalar return values across compiler levels 0, 1 and 2, three seeds, both VM modes and three cache policies. The constructor test uses stand-ins for engine types. Separate checks verify private global assignments and lazy service lookups. The verifier test includes malformed open argument and result lists. The HTTP tests use local socket pairs. Node 18+ enables offline signing and browser request tests, including late responses after Clear.
+The passing checks cover comment handling, a hot loop with large field indices, binary strings, input diagnostics and limits, the complete scoring transcript, October output, HTTP requests, offline release signatures and browser request handling. The last two require Node. The verifier test in [v5/verification.cpp](v5/verification.cpp) depends on the removed v5 serializer and verifier. Run that test in a checkout of [be08bcd](https://github.com/fly7x/luaProtecter/tree/be08bcdfa1c90f71b8bc776277ce084bd864f7bd) with its matching CMake configuration.
 
-## Checking what Mode 2 discloses
+The scoring check compares prints and return values against plain Luau across two modes, three seeds and five source headers. It checks scores 147 and 132, verification values 24922 and 24367, and all six history entries. The October output check compares the entire generated file for seed 1 in each mode with reference hashes from 82dbbf3.
 
-The verification test compares six small programs across three build seeds. Within one size range all files must have the same length. At a fixed seed the verifier, pair table and interpreter must match across different programs. The test also covers the two sides of the first two frame boundaries, damaged padding, trailing data and truncation.
+A separate local comparison matched 36 of 36 generated files byte for byte using `scoring`, `active`, `callbacks`, `semantics`, `edge_cases` and `runtime`, both modes and seeds 1, 0x5acd5a13 and 0xffffffff. The reference used the same Luau submodule and explicitly selected the mode. This tests output parity only. A separate mock of Roblox services passed 18 benchmark cases and 2,500 callbacks with default mode, explicit Mode 1 and explicit Mode 2. Studio performance and the reported trading build remain unverified.
 
-The private-record fixtures compare compiler constants and entire fixed-seed outputs. Changing only the private field names and discarded settings must leave the output identical. Additional fixtures check quoted keys, closures, aliases, computed indices, initializer side effects and crowded functions. The production API continues to pick a fresh seed for each request.
+In a 16-round local comparison using `measure.py`, the median four-update batch took 0.028 ms in plain Luau, 0.723 ms in v5.2 and 20.793 ms after rollback. This measures a simulated workload without rendering or scheduling. Actual frame times depend on the device and experience.
 
-For a separate behavior comparison, use a new, non-sensitive script that takes several inputs. Keep the source and expected results separate from the generated file. Compare outputs on additional inputs as well as the initial example. A matching printed message by itself does not verify the original implementation.
+## Client limits
+
+Both builds ship the logic needed to execute the script. A file match or a successful benchmark cannot measure resistance to reconstruction. October uses checksums and sampled instruction checks. It lacks v5.2's complete program verifier and restricted global bindings. Use only trusted input and keep credentials and authoritative decisions out of client code. Already generated scripts retain their own VM until regenerated.
 
 ## Comparing performance
 
 Use the same input files with every build. The CLI defaults to Mode 2.
 
-For a local comparison with unprotected Luau, run the following command on the trusted fixtures in this repository. Repeat the `--build` argument with additional labels and paths to include other binaries. The runner requires an entry print added to each input by the driver. It measures loading, startup, execution, VM allocator peaks and the UI workload's internal timer. The CSV preserves the individual samples. See the [audit](../docs/audit-v5.2.md) for the precise definitions and results.
+For a local comparison with unprotected Luau, run the following command on the trusted fixtures in this repository. Repeat the `--build` argument with additional labels and paths to include other binaries. The runner requires an entry print added to each input by the driver. It measures loading, startup, execution, VM allocator peaks and the UI workload's internal timer. The CSV preserves the individual samples. The [archived v5.2 audit](../docs/audit-v5.2.md) describes the measurement method.
 
 ```sh
 python3 tests/measure.py --runner build/profile_vm --build current=build/bin/luaProtecter --rounds 24 --csv build/measure.csv
@@ -53,11 +68,3 @@ Alternate run order and compare medians over multiple independently generated ou
 Put `toggle_monitor.luau` in StarterPlayerScripts as a separate **unprotected** LocalScript. Open Output. Enable only the original version of the UI and press Play. Leave the feature off until the prompt, then turn it on for the rest of the test. Stop Play and repeat with just the protected UI. Use the same place, camera, and graphics settings in each run.
 
 The monitor reports 10 seconds off, a 5-second transition, and 10 seconds on. Compare the ON frame times, including the 95th percentile, across separate Play sessions. The SWITCH window includes your reaction time. Repeat each test a few times to check for variation. Frame time includes rendering and other scripts.
-
-## Scope
-
-The bundled VM uses [internal instruction format 5](../docs/vm-v5.md). Existing generated scripts include their own interpreter. The browser API keeps the same inputs and outputs. Responses use `Cache-Control: no-store`. Mode 2 stays the default and Hybrid is unchanged. The VM caches up to 64 strings of at most 64 bytes per active function call. A suspended call may retain its cache until it finishes. Keep credentials and authoritative decisions out of LocalScripts.
-
-Frequently executed functions can reuse frozen numeric operands and run common instruction pairs together. The operand cache holds at most 4,096 instruction words per generated script, with five numeric slots per word plus table overhead. It applies to functions of up to 1,024 words. Larger functions and functions that do not fit in the remaining budget keep the regular interpreter. Both paths count individual instructions for the per-call limit. The loader verifies the whole program before execution.
-
-Exact source locations, stack limits, environment manipulation and weak-table collection timing can differ from plain Luau. Passing these tests does not establish full engine compatibility.

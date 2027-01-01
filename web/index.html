@@ -82,7 +82,7 @@
       <div class="step">
         <div class="step-num">02</div>
         <h3>Mutate</h3>
-        <p>The compiler removes unused instructions and constants, then assigns an opcode map for each build.</p>
+        <p>The translator assigns a new opcode map for each build.</p>
       </div>
       <div class="step">
         <div class="step-num">03</div>
@@ -92,7 +92,7 @@
       <div class="step">
         <div class="step-num">04</div>
         <h3>Integrity</h3>
-        <p>The loader checks the payload and validates instructions, branches and closures before running your code.</p>
+        <p>The loader checks the payload. The VM periodically checks a sample of instructions while your code runs.</p>
       </div>
     </div>
   </div>

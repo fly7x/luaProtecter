@@ -1,5 +1,4 @@
 #include "compiler.hpp"
-#include "ast_pipeline.hpp"
 #include "luacode.h"
 #include "Luau/Bytecode.h"
 #include <cstring>
@@ -14,32 +13,13 @@ Compiler::Result Compiler::compile(const std::string& source) const {
     }
 
     lua_CompileOptions options{};
-    // Inline eligible local functions before translating to VM instructions.
-    // The custom pool has no vector type, so keep vector.create as a call.
-    static const char* const disabledBuiltins[] = {"vector.create", nullptr};
-    options.disabledBuiltins = disabledBuiltins;
-    options.optimizationLevel = 2;
+    options.optimizationLevel = 1;
     options.debugLevel = 0;
     options.typeInfoLevel = 0;
     options.coverageLevel = 0;
 
-    const std::string lowered = Protect::lowerPrivateRecords(source);
     size_t bytecodeSize = 0;
-    char* compiled = luau_compile(lowered.data(), lowered.size(), &options, &bytecodeSize);
-
-    // Scalar replacement can exhaust Luau's local register budget. Retry
-    // with slots first so a crowded function needn't expose private names.
-    if (lowered != source && (!compiled || !bytecodeSize || compiled[0] == 0)) {
-        const auto slots = Protect::lowerPrivateRecords(source, false);
-        if (slots != lowered && slots != source) {
-            std::free(compiled);
-            compiled = luau_compile(slots.data(), slots.size(), &options, &bytecodeSize);
-        }
-        if (!compiled || !bytecodeSize || compiled[0] == 0) {
-            std::free(compiled);
-            compiled = luau_compile(source.data(), source.size(), &options, &bytecodeSize);
-        }
-    }
+    char* compiled = luau_compile(source.data(), source.size(), &options, &bytecodeSize);
 
     if (!compiled || bytecodeSize == 0) {
         result.error = "Luau compile returned nothing";

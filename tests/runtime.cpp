@@ -127,32 +127,42 @@ void checkRejected(const std::string& source, const std::string& expected) {
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 2) throw std::runtime_error("expected a Luau test file");
-        std::ifstream file(argv[1]);
-        if (!file) throw std::runtime_error("cannot open Luau test file");
-        const std::string source(std::istreambuf_iterator<char>(file), {});
-        check(source);
-        check("--!optimize 0\n" + source);
-        check("--!optimize 1\n" + source);
-        checkLargeFunction();
-        checkHotFunction();
-        checkStrings();
-        // A forwarding frame per interpreted call used to exceed the native
-        // stack on a depth that the direct Luau program supports.
-        Transformer::Options mode2;
-        mode2.vmHeads = 2;
-        const std::string recursion = R"luau(
-            local function deep(n)
-                if n == 0 then return 101 end
-                return deep(n - 1)
-            end
-            assert(deep(10000) == 101)
-            return "vm-test-marker-8d9c21", nil, false
-        )luau";
-        run(recursion, "direct recursion");
-        run(Transformer(1).protect(recursion, mode2), "VM recursion");
-        checkRejected("return '" + std::string(100001, 'x') + "'", "length limit");
-        checkRejected("local = 1", "Compilation failed: :1:");
+        if (argc != 2) throw std::runtime_error("expected a test name or Luau file");
+        const std::string name = argv[1];
+        if (name == "large") {
+            checkLargeFunction();
+        } else if (name == "hot") {
+            checkHotFunction();
+        } else if (name == "strings") {
+            checkStrings();
+        } else if (name == "limits") {
+            checkRejected("return '" + std::string(100001, 'x') + "'", "length limit");
+            checkRejected("local = 1", "Compilation failed: :1:");
+            std::string functions = "local t = {}\n";
+            for (int i = 1; i <= 512; ++i)
+                functions += "t[" + std::to_string(i) + "] = function() return " + std::to_string(i) + " end\n";
+            checkRejected(functions + "return t", "too many functions");
+        } else if (name == "recursion") {
+            Transformer::Options mode2;
+            mode2.vmHeads = 2;
+            const std::string recursion = R"luau(
+                local function deep(n)
+                    if n == 0 then return 101 end
+                    return deep(n - 1)
+                end
+                assert(deep(10000) == 101)
+                return "vm-test-marker-8d9c21", nil, false
+            )luau";
+            run(recursion, "direct recursion");
+            run(Transformer(1).protect(recursion, mode2), "VM recursion");
+        } else {
+            std::ifstream file(name);
+            if (!file) throw std::runtime_error("cannot open Luau test file");
+            const std::string source(std::istreambuf_iterator<char>(file), {});
+            check(source);
+            check("--!optimize 0\n" + source);
+            check("--!optimize 1\n" + source);
+        }
     } catch (const std::exception& ex) {
         std::cerr << ex.what() << '\n';
         return 1;

@@ -1,5 +1,7 @@
 # FLYX VM v5.2
 
+> Archived for [v5.2 at be08bcd](https://github.com/fly7x/luaProtecter/tree/be08bcdfa1c90f71b8bc776277ce084bd864f7bd). The current build uses the [October VM](../tests/README.md). Its behavior and limits differ.
+
 Mode 2 produces a single Luau file for a current Roblox LocalScript. It runs without a network request, a server script, a supplied key, or dynamic source loading. Mode 2 is the default in the CLI, website and Transformer API. Hybrid is unchanged and needs dynamic loading.
 
 ## What a recipient can learn

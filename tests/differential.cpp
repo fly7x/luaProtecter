@@ -18,7 +18,6 @@
 
 namespace {
 using namespace Protect;
-using Cache = Virtualizer::Options::Cache;
 
 std::string read(const std::string& file) {
     std::ifstream in(file, std::ios::binary);
@@ -99,33 +98,30 @@ int compare(const std::string& src, const std::string& name, const std::string& 
         throw std::runtime_error("scoring transcript mismatch");
     if (reference.output.empty() && reference.returns.empty()) throw std::runtime_error("empty reference");
     int total = 0;
-    for (int level : {0, 1, 2}) {
-        auto input = "--!optimize " + std::to_string(level) + "\n" + src;
-        const auto compiled = Compiler().compile(removeComments(input));
+    for (std::string directive : {"", "--!optimize 0", "--!optimize 1", "--!optimize 2", "--!native"}) {
+        auto input = directive.empty() ? src : directive + "\n" + src;
+        const auto compiled = Compiler().compile(removeComments(input, true));
         if (!compiled.success) throw std::runtime_error(name + " " + compiled.error);
         for (uint32_t seed : {1u, 0x5acd5a13u, 0xffffffffu}) {
             auto ir = Translator(seed).translate(compiled.bytecode);
             if (!ir.success) throw std::runtime_error(name + " " + ir.error);
             auto data = Obfuscator(seed).obfuscate(ir.encoded);
             for (int mode : {1, 2}) {
-                for (auto policy : {Cache::Off, Cache::Immediate, Cache::Adaptive}) {
-                    Virtualizer::Options opt;
-                    opt.heads = mode;
-                    opt.cache = policy;
-                    auto label = name + " level " + std::to_string(level) + " mode " + std::to_string(mode) +
-                                 " cache " + std::to_string(int(policy)) + " seed " + std::to_string(seed);
-                    auto code = Virtualizer(seed).emitVirtualizedScript(data, opt, &ir.usage);
-                    if (policy == Cache::Adaptive) {
-                        Transformer::Options options;
-                        options.vmHeads = mode;
-                        if (Transformer(seed).protect(input, options) != code)
-                            throw std::runtime_error(label + " different production path");
-                    }
-                    auto got = execute(code, label, setup);
-                    if (got.output != reference.output || got.returns != reference.returns)
-                        throw std::runtime_error(label + " different output or return values");
-                    ++total;
-                }
+                Virtualizer::Options opt;
+                opt.heads = mode;
+                auto label = name + (directive.empty() ? "" : " " + directive) + " mode " + std::to_string(mode) +
+                             " seed " + std::to_string(seed);
+                auto code = Virtualizer(seed).emitVirtualizedScript(data, opt);
+                Transformer::Options options;
+                options.vmHeads = mode;
+                if (Transformer(seed).protect(input, options) != code)
+                    throw std::runtime_error(label + " different production path");
+                if (mode == 2 && Transformer(seed).protect(input) != code)
+                    throw std::runtime_error(label + " wrong default mode");
+                auto got = execute(code, label, setup);
+                if (got.output != reference.output || got.returns != reference.returns)
+                    throw std::runtime_error(label + " different output or return values");
+                ++total;
             }
         }
     }
@@ -163,10 +159,20 @@ return "isolated"
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 2) return 2;
+    if (argc != 2 && argc != 3) return 2;
+    const std::string selected = argc == 3 ? argv[2] : "all";
+    int ran = 0;
     std::string root = std::string(argv[1]) + "/";
+    if (selected == "october1" || selected == "october2") {
+        Transformer::Options options;
+        options.vmHeads = selected.back() - '0';
+        std::cout << Transformer(1).protect(read(root + "scoring.luau"), options);
+        return 0;
+    }
     int failures = 0;
-    auto test = [&](auto fn) {
+    auto test = [&](const std::string& name, auto fn) {
+        if (selected != "all" && selected != name) return;
+        ++ran;
         try {
             fn();
         } catch (const std::exception& e) {
@@ -175,8 +181,8 @@ int main(int argc, char** argv) {
         }
     };
     for (std::string name : {"scoring", "edge_cases", "semantics"})
-        test([&] { compare(read(root + name + ".luau"), name); });
-    test([] {
+        test(name, [&] { compare(read(root + name + ".luau"), name); });
+    test("constructors", [] {
         // Simulate the engine's type tags. The constructor must see the
         // caller's original table, even for invalid or long keypoint lists.
         compare(R"(
@@ -195,6 +201,6 @@ ColorSequence={new=function(t) return t end}
 NumberSequence={new=function(t) assert(t[2]~="invalid") return t end}
 )");
     });
-    test(environment);
-    return failures ? 1 : 0;
+    test("environment", environment);
+    return ran == 0 || failures ? 1 : 0;
 }

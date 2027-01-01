@@ -170,6 +170,28 @@ std::string Transformer::protect(const std::string& source) const {
     return protect(source, opts);
 }
 
+// The October loader can silently stop on oversized programs. Keep the
+// existing build limits outside the emitter so accepted output is unchanged.
+static void checkProgramSize(const Translator::Result& program) {
+    if (program.protos.size() > 512)
+        throw std::runtime_error("too many functions for the generated VM");
+    size_t words = 0, constants = 0, strings = 0;
+    for (const auto& proto : program.protos) {
+        if (proto.code.size() > 250000 || proto.constants.size() > 10000)
+            throw std::runtime_error("function exceeds VM limits");
+        words += proto.code.size();
+        constants += proto.constants.size();
+        for (const auto& constant : proto.constants) {
+            if (constant.s.size() > 100000)
+                throw std::runtime_error("string literal exceeds VM length limit");
+            strings += constant.s.size();
+        }
+    }
+    if (words > 500000 || constants > 100000 || strings > 4 * 1024 * 1024 ||
+        program.encoded.size() > 8 * 1024 * 1024)
+        throw std::runtime_error("program exceeds aggregate VM limits");
+}
+
 std::string Transformer::protect(const std::string& source, const Options& options) const {
     if (source.empty())
         throw std::runtime_error("empty source");
@@ -181,7 +203,7 @@ std::string Transformer::protect(const std::string& source, const Options& optio
 
     std::string processed = source;
     if (options.removeComments)
-        processed = removeComments(processed);
+        processed = removeComments(processed, options.virtualize);
 
     if (options.wholeScriptEncrypt && !options.virtualize)
         return emitHybrid(processed, seed);
@@ -195,6 +217,7 @@ std::string Transformer::protect(const std::string& source, const Options& optio
     auto translated = translator.translate(compiled.bytecode);
     if (!translated.success)
         throw std::runtime_error(std::string("Translate failed: ") + translated.error);
+    checkProgramSize(translated);
 
     Obfuscator obfuscator(seed);
     Bytecode sealed = obfuscator.obfuscate(translated.encoded);
@@ -202,7 +225,10 @@ std::string Transformer::protect(const std::string& source, const Options& optio
     Protect::Virtualizer::Options vopts;
     vopts.heads = (options.vmHeads <= 1) ? 1 : 2;
     vopts.watchdog = true;
+    vopts.strictEnv = false;
+    vopts.safeParse = options.safeParse;
+    vopts.dense = true;
 
     Protect::Virtualizer virtualizer(seed);
-    return virtualizer.emitVirtualizedScript(sealed, vopts, &translated.usage);
+    return virtualizer.emitVirtualizedScript(sealed, vopts);
 }

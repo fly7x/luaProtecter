@@ -18,8 +18,6 @@ add_library(protector_core STATIC
     src/virtualizer.cpp
     src/vm.cpp
     src/translator.cpp
-    src/program.cpp
-    src/verification.cpp
     src/ast_pipeline.cpp
 )
 
@@ -59,17 +57,30 @@ if(BUILD_TESTING)
     add_executable(runtime_tests tests/runtime.cpp)
     target_include_directories(runtime_tests PRIVATE src)
     target_link_libraries(runtime_tests PRIVATE protector_core)
-    add_test(NAME vm_semantics COMMAND runtime_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/semantics.luau)
-    add_executable(verification_tests tests/verification.cpp)
-    target_include_directories(verification_tests PRIVATE src)
-    target_link_libraries(verification_tests PRIVATE protector_core)
-    add_test(NAME vm_verification COMMAND verification_tests)
-    set_tests_properties(vm_semantics vm_verification PROPERTIES TIMEOUT 60)
     add_executable(differential_tests tests/differential.cpp)
     target_include_directories(differential_tests PRIVATE src)
     target_link_libraries(differential_tests PRIVATE protector_core)
-    add_test(NAME vm_differential COMMAND differential_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-    set_tests_properties(vm_differential PROPERTIES TIMEOUT 120)
+    foreach(case hot strings limits)
+        add_test(NAME vm_${case} COMMAND runtime_tests ${case})
+        set_tests_properties(vm_${case} PROPERTIES TIMEOUT 60)
+    endforeach()
+    add_test(NAME vm_scoring COMMAND differential_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests scoring)
+    set_tests_properties(vm_scoring PROPERTIES TIMEOUT 120)
+
+    add_test(NAME vm_october_output COMMAND ${CMAKE_COMMAND}
+        -DRUNNER=$<TARGET_FILE:differential_tests> -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/october.cmake)
+
+    # Keep later Luau compatibility tests visible. The unmodified October
+    # release fails these checks too. See tests/README.md for the comparison.
+    add_test(NAME vm_semantics COMMAND runtime_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/semantics.luau)
+    add_test(NAME vm_large COMMAND runtime_tests large)
+    add_test(NAME vm_recursion COMMAND runtime_tests recursion)
+    foreach(case edge_cases semantics constructors environment)
+        add_test(NAME diff_${case} COMMAND differential_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests ${case})
+    endforeach()
+    set_tests_properties(vm_semantics vm_large vm_recursion diff_edge_cases diff_semantics
+        diff_constructors diff_environment PROPERTIES LABELS v5_compatibility TIMEOUT 120)
+
     add_executable(profile_vm EXCLUDE_FROM_ALL tests/profile.cpp)
     target_link_libraries(profile_vm PRIVATE Luau.Compiler Luau.VM)
     add_executable(http_tests tests/http.cpp src/http.cpp)

@@ -17,4 +17,10 @@ int main() {
             return 1;
         }
     }
+    const std::string directives = "--!strict\n--!optimize 2\n--!native\nreturn `--!native`";
+    if (removeComments(directives) != directives ||
+        removeComments(directives, true) != "--!strict\n             \n         \nreturn `--!native`") {
+        std::cerr << "Failed to preserve non-VM directives and literal text\n";
+        return 1;
+    }
 }

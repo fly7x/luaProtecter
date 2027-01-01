@@ -1,5 +1,7 @@
 # FLYX v5.1 audit and v5.2 validation
 
+> Archived for [v5.2 at be08bcd](https://github.com/fly7x/luaProtecter/tree/be08bcdfa1c90f71b8bc776277ce084bd864f7bd). The current build uses the [October VM](../tests/README.md). Its behavior and limits differ.
+
 **Decision.** Use v5.2 for its stricter runtime checks, script-local globals and smaller private settings representation. Treat all behavior delivered in a LocalScript as recoverable. There is no verified basis for ranking v5.2 above October for resistance to decompilation.
 
 | Reference | What was examined |

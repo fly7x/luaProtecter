@@ -1,4 +1,5 @@
 #pragma once
 #include <string>
 
-std::string removeComments(const std::string& source);
+// Only the October VM requires a fixed compiler optimization level.
+std::string removeComments(const std::string& source, bool useVmSettings = false);
