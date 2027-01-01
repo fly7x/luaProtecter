@@ -28,15 +28,29 @@ if (modeEl) {
 }
 
 if (source) {
+    let active;
+    function discardOutput() {
+        active?.abort();
+        active = undefined;
+        output.value = "";
+        setStatus("Ready");
+    }
+    source.addEventListener("input", discardOutput);
+    if (modeEl) modeEl.addEventListener("change", discardOutput);
+
     document.getElementById("protectButton").onclick = async () => {
+        discardOutput();
         if (!source.value.trim()) {
             setStatus("Paste source first", "error");
             return;
         }
         const mode = (modeEl && modeEl.value) || "2";
+        const request = new AbortController();
+        active = request;
         setStatus("Protecting (" + mode + ")…", "busy");
         try {
             const res = await fetch("/api/obfuscate", {
+                signal: request.signal,
                 method: "POST",
                 cache: "no-store",
                 redirect: "error",
@@ -44,17 +58,21 @@ if (source) {
                 body: JSON.stringify({ code: source.value, mode: mode })
             });
             const text = await res.text();
+            if (request !== active) return;
             let data;
             try {
                 data = JSON.parse(text);
             } catch {
-                throw new Error(text.slice(0, 180) || "Bad server response");
+                throw new Error("Bad server response");
             }
-            if (!data.success) throw new Error(data.error || "Protect failed");
+            if (!data.success || typeof data.code !== "string" || !data.code)
+                throw new Error(data.error || "Protect failed");
             output.value = data.code;
             setStatus("Done [" + (data.mode || mode) + "] — " + new TextEncoder().encode(data.code).length + " bytes", "done");
         } catch (e) {
-            setStatus(String(e.message || e), "error");
+            if (request === active) setStatus(String(e.message || e), "error");
+        } finally {
+            if (request === active) active = undefined;
         }
     };
 
@@ -66,13 +84,13 @@ if (source) {
 
     document.getElementById("clearButton").onclick = () => {
         source.value = "";
-        output.value = "";
-        setStatus("Ready");
+        discardOutput();
     };
 
     source.addEventListener("keydown", (e) => {
         if (e.key === "Tab") {
             e.preventDefault();
+            discardOutput();
             const start = source.selectionStart;
             const end = source.selectionEnd;
             source.value = source.value.slice(0, start) + "    " + source.value.slice(end);

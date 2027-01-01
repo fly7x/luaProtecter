@@ -16,14 +16,21 @@ void emitVerifier(std::ostream& out, const OpcodeMap& map, const ProgramUsage* u
         unsigned id = map[size_t(op)];
         return (id < 10 ? " " : "") + std::to_string(id);
     };
-    // The verifier runs once per prototype. A byte per word marks executable
-    // instruction starts (1), jump destinations (2) and inline data (0).
+    // Like Luau's BytecodeBuilder::validateVariadic, validate the entire
+    // sequence between a dynamic result producer and its consumer. A byte
+    // marks data (0), ordinary instructions (1), targets (2) and open
+    // sequence interiors (3). Only the first instruction may be entered.
     out << R"luau(local function verify(P,fn)
     local code,K,ms,nk,nu=fn.c,fn.k,fn.ms,fn.nk,fn.nu
     local n=#code
     local starts=buffer.create(n)
     local targets={}
     local i=1
+    local open,incoming
+    local function consume(base)
+        if not incoming or incoming<base then fault("invalid result range",i) end
+        incoming=nil
+    end
     local function operand(ok)
         if not ok then fault("invalid operand",i) end
     end
@@ -46,7 +53,8 @@ void emitVerifier(std::ostream& out, const OpcodeMap& map, const ProgramUsage* u
         local nextPC=i+1
         local aux=code[nextPC]
         local terminal=false
-        buffer.writeu8(starts,i-1,1)
+        incoming,open=open,nil
+        buffer.writeu8(starts,i-1,if incoming then 3 else 1)
 )luau";
 
     // Refer to the canonical enum throughout. Unused legacy opcodes and
@@ -114,16 +122,27 @@ void emitVerifier(std::ostream& out, const OpcodeMap& map, const ProgramUsage* u
                 if type(K[k+1])=="number" then num(k) else key(k) end
             else operand(aux<=2) end
             jump(dest) nextPC+=1)luau");
-    rule({Op::CALL}, "operand(a<ms and a+b<=ms and a+c-1<=ms)");
-    rule({Op::RETURN}, "operand(a<=ms and a+b-1<=ms and c==0) terminal=true");
+    rule({Op::CALL}, R"luau(
+            operand(a<ms and a+b<=ms and a+c-1<=ms)
+            if b==0 then consume(a+1) end
+            if c==0 then open=a end)luau");
+    rule({Op::RETURN}, R"luau(
+            operand(a<=ms and a+b-1<=ms and c==0)
+            if b==0 then consume(a) end
+            terminal=true)luau");
     rule({Op::FORPREP, Op::FORLOOP}, "operand(a+2<ms) jump(dest)");
     if (rule({Op::FORGPREP}, "operand(a+2<ms) jump(dest) terminal=true")) {
         out << "            local loop=code[dest]\n"
             << "            operand(loop%256==" << opcode(Op::FORGLOOP) << " and loop//256%256==a)\n";
     }
     rule({Op::FORGLOOP}, "operand(aux and aux>0 and a+3+aux<=ms) jump(dest) nextPC+=1");
-    rule({Op::SETLIST}, "operand(a<ms and b<=ms and b+c-1<=ms and aux and aux>=1 and aux<=16777216) nextPC+=1");
-    rule({Op::VARARG}, "operand(fn.va and a<=ms and a+b-1<=ms and c==0)");
+    rule({Op::SETLIST}, R"luau(
+            operand(a<ms and b<=ms and b+c-1<=ms and aux and aux>=1 and aux<=16777216)
+            if c==0 then consume(b) end
+            nextPC+=1)luau");
+    rule({Op::VARARG}, R"luau(
+            operand(fn.va and a<=ms and a+b-1<=ms and c==0)
+            if b==0 then open=a end)luau");
     rule({Op::GETUPVAL, Op::SETUPVAL}, "operand(a<ms and b<nu and c==0)");
     rule({Op::CLOSEUPVALS}, "operand(a<=ms and d==0)");
     if (rule({Op::CLOSURE}, R"luau(
@@ -143,12 +162,27 @@ void emitVerifier(std::ostream& out, const OpcodeMap& map, const ProgramUsage* u
     rule({Op::CAPTURE, Op::JUNK, Op::EQK, Op::SUPER_CALLK}, "fault(\"invalid instruction placement\",i)");
     for (bool seen : covered)
         if (!seen) throw std::logic_error("missing VM verification rule");
+    // After FASTCALL lowering, only call setup and CLOSEUPVALS may
+    // intervene. Their destinations cannot overwrite the pending list.
     out << R"luau(        else fault("invalid opcode",i) end
+        if incoming then
+            local safe=op==)luau" << opcode(Op::CLOSEUPVALS)
+        << " or (op==" << opcode(Op::NAMECALL) << " and a+1<incoming)\n"
+        << "            if not safe and a<incoming then\n"
+        << "                safe=op==" << opcode(Op::MOVE) << " or op==" << opcode(Op::GETUPVAL)
+        << " or op==" << opcode(Op::GETIMPORT) << " or op==" << opcode(Op::GETGLOBAL)
+        << " or op==" << opcode(Op::SUPER_GETK) << " or op==" << opcode(Op::GETTABLEKS) << "\n"
+        << R"luau(            end
+            if not safe then fault("interrupted result list",i) end
+            open=incoming
+        end
         if nextPC>n and not terminal then fault("missing terminator",i) end
         i=nextPC
     end
     for _,target in targets do
-        if buffer.readu8(starts,target-1)==0 then fault("branch into data",target) end
+        local kind=buffer.readu8(starts,target-1)
+        if kind==0 then fault("branch into data",target) end
+        if kind==3 then fault("branch into result list",target) end
         buffer.writeu8(starts,target-1,2)
     end
     if n<=maxCached then fn.starts=buffer.tostring(starts) end

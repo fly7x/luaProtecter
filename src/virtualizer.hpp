@@ -13,7 +13,7 @@ public:
     struct Options {
         int heads = 1;
         bool watchdog = true;
-        bool strictEnv = false;   // false = merge getgenv / executor globals (hubs)
+        bool strictEnv = true;    // Legacy fields. Environment scope and verification are mandatory.
         bool safeParse = true;
         bool dense = true;
         // Internal differential tests use the same loader and interpreter.

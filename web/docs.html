@@ -120,7 +120,7 @@ Content-Type: application/json
       <h2>Limits &amp; errors</h2>
       <ul>
         <li><strong>Missing code</strong> — the request needs a non-empty <code class="inline">code</code> (or <code class="inline">source</code>) field, or the API returns an error immediately.</li>
-        <li><strong>Request size</strong> — very large scripts may need to be split or sent via the API rather than pasted, depending on how the obfuscator page's editor handles them.</li>
+        <li><strong>Request format</strong> — send a flat JSON object with string fields and a Content-Length. The server accepts up to 16 MiB of request body and 64 KiB of headers. The CLI avoids HTTP upload limits.</li>
         <li><strong>VM limits</strong> — up to 512 functions, 500,000 instruction and data words, 100,000 constants, 4 MiB of string data and 8 MiB of serialized payload. A function can use up to 250,000 words and 10,000 constants. A single string can hold up to 100,000 bytes.</li>
         <li><strong>Instruction budget</strong> — a VM call raises an error after 50 million instructions. Time in native functions and other calls has a separate cost.</li>
         <li><strong>Unknown mode values</strong> fall back to Mode 2. The API also accepts the existing mode aliases.</li>
@@ -135,6 +135,8 @@ Content-Type: application/json
       <p>Yes. A reader can reconstruct client behavior even when the original comments and variable names are gone.</p>
       <h3>Do I need anything installed to run the output?</h3>
       <p>Modes 1 and 2 require a current Luau runtime with <code class="inline">buffer</code> and <code class="inline">table.freeze</code>. Roblox provides both.</p>
+      <h3>Which globals can a protected script use?</h3>
+      <p>VM scripts use a fixed set of Luau and Roblox globals. Global assignments stay in the script. Host environment accessors, dynamic loaders and custom host globals are unavailable. Roblox services, shared objects and required modules still have their usual permissions. Run only code you trust.</p>
       <h3>Which mode should I start with?</h3>
       <p>Start with Mode 2 for Roblox LocalScripts. It runs locally without downloading code or calling <code class="inline">loadstring</code>.</p>
     </section>

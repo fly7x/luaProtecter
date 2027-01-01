@@ -1,4 +1,4 @@
-# FLYX VM v5.1
+# FLYX VM v5.2
 
 Mode 2 produces a single Luau file for a current Roblox LocalScript. It runs without a network request, a server script, a supplied key, or dynamic source loading. Mode 2 is the default in the CLI, website and Transformer API. Hybrid is unchanged and needs dynamic loading.
 
@@ -6,7 +6,13 @@ Mode 2 produces a single Luau file for a current Roblox LocalScript. It runs wit
 
 **Treat the logic you ship to the client as recoverable.** A recipient has the interpreter and everything needed to execute it. The compiler can eliminate data that the program never needs. It cannot hide observable behavior, UI text or Roblox API names required at runtime. Keep credentials and authoritative permission checks out of a LocalScript. If the whole application must run locally, keep its decisions cosmetic or otherwise safe for a player to change.
 
-### What changed since v5
+### What changed in v5.2
+
+See the [audit and measurements](audit-v5.2.md) for the October comparison, test results and compatibility limits. Both VM modes now use a list of standard Luau and Roblox globals, private global assignments and lazy service aliases. They do not import arbitrary host globals, dynamic loaders or host environment accessors. Explicitly shared objects, services and modules retain their capabilities. Run only trusted source.
+
+The verifier checks variable-length argument and return lists before execution. The runtime passes sequence constructor arguments through unchanged. Small, read-only settings declared once at the top level can become local values even when nested functions read them. The changes preserve the version 5 instruction format and existing encoding.
+
+### What changed in v5.1
 
 The October 31 generator (82dbbf3) included its full instruction set for every Mode 2 script. The v5 generator (6cb464a) specialized its interpreter, verifier and candidate instruction pairs for each program. This disclosed which operations could occur. For example, the website's greeting produced four dispatch cases and a constant return produced two.
 
@@ -36,7 +42,7 @@ Returning `config` itself would expose the keys and values to the caller. The op
 
 ## Status of the 29 review items
 
-| Items | What v5.1 does | Remaining limit |
+| Items | What v5.2 does | Remaining limit |
 | --- | --- | --- |
 | 01–02, 07–08 | Keeps the existing reversible byte and string encoding. Short strings are resolved on demand and cached per call. | Values required on the client can be recovered. No confidentiality claim is made for the encoding. |
 | 03–04 | Uses a single bounded binary literal and a Luau buffer. Checks the full program before the first application instruction. | Startup still processes the whole payload. The VM must retain executable instructions. |

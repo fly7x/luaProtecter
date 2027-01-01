@@ -7,6 +7,8 @@ class Transformer {
 public:
     struct Options {
         bool removeComments = true;
+        // Reserved legacy options retained for C++ callers. The VM always
+        // validates the program and uses script-local global bindings.
         bool encodeStrings = false;
         bool encodeNumbers = false;
         bool decoys = false;

@@ -4,13 +4,15 @@ Build from the project root with the pinned Luau submodule checked out.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-cmake --build build --target luaProtecter comment_tests runtime_tests verification_tests -j2
+cmake --build build --target luaProtecter comment_tests runtime_tests verification_tests differential_tests http_tests profile_vm -j2
 ctest --test-dir build --output-on-failure
 ```
 
 The comment test covers lexer regressions. The VM test runs the original Luau program and generated Mode 1 and Mode 2 programs in fresh sandboxed Luau states. It checks return values as well as assertions so an early loader exit fails. Fixtures exercise 100 table literals, more than 255 distinct keys, binary strings, jumps into a loop tail, and closures sharing the same instructions. Three seeds check that the output changes and that the test marker is absent from the emitted source. These checks do not measure resistance to reverse engineering.
 
 The verification test builds valid programs and malformed fixtures using the same serializer. It exercises every shortened prefix of a small program, bad lengths, invalid tags, branch and capture boundaries, the execution budget, cache transitions, long jumps, and elimination of private settings. It requires either a numeric return marker or a specific diagnostic. The release signing test runs when Node is installed and uses ephemeral Ed25519 keys in a temporary directory.
+
+The differential test runs four fixtures in fresh sandboxed Luau states. It checks the complete scoring transcript and compares printed output and scalar return values across compiler levels 0, 1 and 2, three seeds, both VM modes and three cache policies. The constructor test uses stand-ins for engine types. Separate checks verify private global assignments and lazy service lookups. The verifier test includes malformed open argument and result lists. The HTTP tests use local socket pairs. Node 18+ enables offline signing and browser request tests, including late responses after Clear.
 
 ## Checking what Mode 2 discloses
 
@@ -23,6 +25,14 @@ For a separate behavior comparison, use a new, non-sensitive script that takes s
 ## Comparing performance
 
 Use the same input files with every build. The CLI defaults to Mode 2.
+
+For a local comparison with unprotected Luau, run the following command on the trusted fixtures in this repository. Repeat the `--build` argument with additional labels and paths to include other binaries. The runner requires an entry print added to each input by the driver. It measures loading, startup, execution, VM allocator peaks and the UI workload's internal timer. The CSV preserves the individual samples. See the [audit](../docs/audit-v5.2.md) for the precise definitions and results.
+
+```sh
+python3 tests/measure.py --runner build/profile_vm --build current=build/bin/luaProtecter --rounds 24 --csv build/measure.csv
+```
+
+To generate individual scripts without the timing marker, use the CLI directly.
 
 ```sh
 build/bin/luaProtecter tests/active.luau build/active-protected.luau 2

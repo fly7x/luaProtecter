@@ -17,8 +17,8 @@ try {
         writeFileSync(join(dir, name + ".pem"), privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
         writeFileSync(join(dir, name + ".pub"), publicKey.export({ type: "spki", format: "pem" }));
     }
-    function check(expected, action, key, release = "1.0") {
-        const result = spawnSync(process.execPath, [cli, action, artifact, release, join(dir, key)], { encoding: "utf8" });
+    function check(expected, action, key, release = "1.0", target = artifact) {
+        const result = spawnSync(process.execPath, [cli, action, target, release, join(dir, key)], { encoding: "utf8" });
         assert.equal(result.status, expected, result.stdout + result.stderr);
     }
     check(0, "sign", "one.pem");
@@ -37,6 +37,16 @@ try {
     check(1, "verify", "one.pub");
     writeFileSync(artifact + ".sig", signature.subarray(0, 63));
     check(1, "verify", "one.pub");
+    if (process.argv[2]) {
+        const source = fileURLToPath(new URL("./scoring.luau", import.meta.url));
+        const target = join(dir, "protected.luau");
+        const build = spawnSync(process.argv[2], [source, target, "2"], {encoding: "utf8"});
+        assert.equal(build.status, 0, build.stderr);
+        check(0, "sign", "one.pem", "scoring-1", target);
+        check(0, "verify", "one.pub", "scoring-1", target);
+        writeFileSync(target, readFileSync(target, "utf8") + "\n");
+        check(1, "verify", "one.pub", "scoring-1", target);
+    }
 } finally {
     rmSync(dir, { recursive: true, force: true });
 }

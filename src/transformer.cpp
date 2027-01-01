@@ -202,9 +202,6 @@ std::string Transformer::protect(const std::string& source, const Options& optio
     Protect::Virtualizer::Options vopts;
     vopts.heads = (options.vmHeads <= 1) ? 1 : 2;
     vopts.watchdog = true;
-    vopts.strictEnv = false;
-    vopts.safeParse = options.safeParse;
-    vopts.dense = true;
 
     Protect::Virtualizer virtualizer(seed);
     return virtualizer.emitVirtualizedScript(sealed, vopts, &translated.usage);

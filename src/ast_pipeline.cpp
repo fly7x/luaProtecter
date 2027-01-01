@@ -120,6 +120,8 @@ struct Record {
     std::vector<FieldEdit> edits;
     bool privateOnly = true;
     bool scalar = false;
+    bool captured = false;
+    bool assigned = false;
     Luau::AstStatLocal* statement = nullptr;
     size_t declarations = 0;
     std::bitset<257> referenced; // slots start at one
@@ -178,8 +180,7 @@ struct Records final : Luau::AstVisitor {
     bool access(Luau::AstExprLocal* local, const std::string& key, Luau::Location range) {
         auto it = records.find(local->local);
         if (it != records.end()) {
-            // Keep the table as a shared object across closure boundaries.
-            if (local->upvalue) it->second.scalar = false;
+            if (local->upvalue) it->second.captured = true;
             it->second.add(key, range, local->location.end, FieldEdit::Access);
         }
         return false; // the base is classified and a literal key has no children
@@ -197,6 +198,26 @@ struct Records final : Luau::AstVisitor {
         // Recurse into dynamic indices so an observable base opts out.
         if (!local || !key) return true;
         return access(local, stringKey(key), node->location);
+    }
+
+    void assignment(Luau::AstExpr* target) {
+        Luau::AstExpr* base = nullptr;
+        if (auto* name = target->as<Luau::AstExprIndexName>()) base = name->expr;
+        if (auto* item = target->as<Luau::AstExprIndexExpr>()) base = item->expr;
+        auto* local = base ? base->as<Luau::AstExprLocal>() : nullptr;
+        if (!local) return;
+        auto it = records.find(local->local);
+        if (it != records.end()) it->second.assigned = true;
+    }
+
+    bool visit(Luau::AstStatAssign* node) override {
+        for (auto* target : node->vars) assignment(target);
+        return true;
+    }
+
+    bool visit(Luau::AstStatCompoundAssign* node) override {
+        assignment(node->var);
+        return true;
     }
 
     bool visit(Luau::AstStatFunction* node) override {
@@ -231,7 +252,11 @@ std::string lowerPrivateRecords(const std::string& source, bool allowScalars) {
     for (const auto& entry : visitor.records) {
         const Record& record = entry.second;
         if (!record.privateOnly) continue;
-        bool scalar = canUseTemps && record.scalar && record.slots.size() == record.declarations;
+        // Read-only settings declared once at module scope can be folded
+        // through closures. Keep shared mutable or repeated instances intact.
+        const bool single = !entry.first->functionDepth && !entry.first->loopDepth;
+        const bool scalar = canUseTemps && record.scalar && record.slots.size() == record.declarations &&
+            (!record.captured || (single && !record.assigned));
         std::string prefix;
         if (scalar) {
             // Scalar replacement exposes constant expressions to Luau's own

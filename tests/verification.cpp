@@ -274,6 +274,44 @@ void structuralTests() {
     reject(method, "invalid operand");
 }
 
+void resultListTests() {
+    const auto done = word(Op::RETURN, 0, 1);
+    const auto open = word(Op::VARARG, 1, 0);
+    const auto finish = word(Op::RETURN, 1, 0);
+    const auto call = word(Op::CALL, 0, 0, 1);
+    auto invalid = [&](std::vector<uint32_t> code, const char* message) {
+        auto p = fixture();
+        p.maxstack = 4;
+        p.isvararg = 1;
+        p.constants = {{FlyConstant::STRING, false, 0, "method"}};
+        p.code = std::move(code);
+        for (int heads : {1, 2}) {
+            Options opts;
+            opts.heads = heads;
+            run(generate(translator.encodeCustom({p}, 0), opts), message);
+        }
+    };
+    invalid({finish}, "invalid result range");
+    invalid({call, done}, "invalid result range");
+    invalid({word(Op::SETLIST, 0, 1, 0), 1, done}, "invalid result range");
+    invalid({open, word(Op::RETURN, 2, 0)}, "invalid result range");
+    invalid({open, word(Op::CALL, 1, 0, 1), done}, "invalid result range");
+    invalid({open, word(Op::SETLIST, 0, 2, 0), 1, done}, "invalid result range");
+    invalid({open, done}, "interrupted result list");
+    invalid({open, open, finish}, "interrupted result list");
+    invalid({open, word(Op::LOADN, 0, 2), finish}, "interrupted result list");
+    invalid({open, word(Op::MOVE, 1, 0), finish}, "interrupted result list");
+    invalid({open, word(Op::NAMECALL, 0, 0, 0), call, done}, "interrupted result list");
+    invalid({word(Op::JMPIF, 0, 1), open, finish}, "branch into result list");
+    invalid({word(Op::JMPIF, 0, 1), open, word(Op::CLOSEUPVALS), finish}, "branch into result list");
+    invalid({open, finish, word(Op::JMP, 0, 254, 255)}, "branch into result list");
+    auto zero=fixture();
+    zero.isvararg=1;
+    zero.maxstack=2;
+    zero.code={word(Op::LOADN,0,73), open, word(Op::CLOSEUPVALS),word(Op::RETURN,0,0)};
+    run(generate(translator.encodeCustom({zero},0)));
+}
+
 void livenessTests() {
     FlyProto p;
     p.constants = {{FlyConstant::STRING, false, 0, "discarded"}, {FlyConstant::NUMBER, false, 73, {}}};
@@ -426,6 +464,23 @@ return increment(3) + count
                     "captured record retained private data");
     run(captured);
     run(generate(capturedIR.encoded));
+    // A read-only top-level record need not carry any layout or
+    // placeholder fields through a closure.
+    const std::string settingsRead = R"luau(
+local settings={initial=31,threshold=12,ignored="unused"}
+local function read(x) return settings.initial+settings.threshold+x end
+return read(30)
+)luau";
+    require(lowerPrivateRecords(settingsRead).find('{') == std::string::npos, "retained static settings table");
+    run(generate(compile(settingsRead).encoded));
+    for (const auto* body :
+         {"local t={x=1} local function read() return t.x end t.x=73 return read()",
+          "local t={x=1} local function read() return t.x end t['x']+=72 return read()",
+          "local t={x=1} local function write() t.x=73 end write() return t.x",
+          "local function build() local t={x=73} return function() return t.x end end return build()()"}) {
+        require(lowerPrivateRecords(body).find('{') != std::string::npos, "shared instance replaced");
+        run(generate(compile(body).encoded));
+    }
     // With a fixed seed, changing only private names and discarded data
     // must leave no trace anywhere in the delivered file.
     auto settings = [](const std::string& key, const std::string& note) {
@@ -536,6 +591,7 @@ int main() {
         envelopeTests();
         mode2Tests();
         structuralTests();
+        resultListTests();
         livenessTests();
         layoutTests();
         recordTests();
