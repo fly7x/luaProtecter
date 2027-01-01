@@ -20,8 +20,8 @@ struct AstResult {
 // Step 1: parse with Luau AST. Zero transforms → output runs like original.
 AstResult astPassThrough(const std::string& source, const AstOptions& options = {});
 
-// Lower private record fields to locals or slots only when every use is a
-// direct dot access. Public, reflected and dynamically indexed tables stay intact.
-std::string lowerPrivateRecords(const std::string& source);
+// Only records with direct dot or constant-string accesses can be lowered.
+// Slot-only lowering preserves the number of locals in crowded functions.
+std::string lowerPrivateRecords(const std::string& source, bool allowScalars = true);
 
 } // namespace Protect

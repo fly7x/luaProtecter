@@ -5,6 +5,7 @@
 #include "Luau/BytecodeBuilder.h"
 
 #include <algorithm>
+#include <bitset>
 #include <sstream>
 #include <unordered_map>
 #include <vector>
@@ -82,12 +83,36 @@ AstResult astPassThrough(const std::string& source, const AstOptions& options) {
 }
 
 namespace {
+bool isLiteral(Luau::AstExpr* expr) {
+    return expr->is<Luau::AstExprConstantNumber>() || expr->is<Luau::AstExprConstantBool>() ||
+           expr->is<Luau::AstExprConstantString>() || expr->is<Luau::AstExprConstantNil>();
+}
+
+// An unused settings field may itself contain a tree of static data. Only
+// discard constructors whose keys and values cannot call code or raise a
+// key error. In particular, never discard a computed key or a function call.
+bool isStaticData(Luau::AstExpr* expr) {
+    if (isLiteral(expr)) return true;
+    auto* table = expr->as<Luau::AstExprTable>();
+    if (!table) return false;
+    for (const auto& item : table->items) {
+        if (item.key && !item.key->is<Luau::AstExprConstantString>()) return false;
+        if (!isStaticData(item.value)) return false;
+    }
+    return true;
+}
+
+std::string stringKey(const Luau::AstExprConstantString* key) {
+    return key->value.size ? std::string(key->value.data, key->value.size) : std::string();
+}
+
 struct FieldEdit {
-    Luau::Location name;
-    Luau::Position dot;
-    Luau::Position base;
+    enum Kind { NamedKey, BracketKey, Access };
+    Luau::Location range;
+    Luau::Position baseEnd;
     size_t slot;
-    bool declaration;
+    Kind kind;
+    Luau::AstExpr* initializer;
 };
 
 struct Record {
@@ -96,18 +121,24 @@ struct Record {
     bool privateOnly = true;
     bool scalar = false;
     Luau::AstStatLocal* statement = nullptr;
-    std::vector<Luau::Location> values;
+    size_t declarations = 0;
+    std::bitset<257> referenced; // slots start at one
 
-    void add(const std::string& key, Luau::Location name, Luau::Position dot,
-             Luau::Position base, bool declaration) {
+    void add(const std::string& key, Luau::Location range, Luau::Position baseEnd,
+             FieldEdit::Kind kind, Luau::AstExpr* initializer = nullptr) {
         if (!privateOnly) return;
         size_t slot = slots.emplace(key, slots.size() + 1).first->second;
         if (slot > 256) {
             privateOnly = false;
             return;
         }
-        if (declaration && slot != edits.size() + 1) scalar = false;
-        edits.push_back({name, dot, base, slot, declaration});
+        if (kind == FieldEdit::Access) {
+            referenced.set(slot);
+        } else {
+            ++declarations;
+            if (slot != declarations || !isLiteral(initializer)) scalar = false;
+        }
+        edits.push_back({range, baseEnd, slot, kind, initializer});
     }
 };
 
@@ -126,19 +157,14 @@ struct Records final : Luau::AstVisitor {
         record.statement = node;
         record.scalar = !node->isConst && table->items.size > 0 && table->items.size <= 8;
         for (const auto& item : table->items) {
-            if (item.kind != Luau::AstExprTable::Item::Kind::Record) {
+            auto* key = item.key ? item.key->as<Luau::AstExprConstantString>() : nullptr;
+            if (!key) {
                 record.privateOnly = false;
                 break;
             }
-            const auto* key = item.key->as<Luau::AstExprConstantString>();
-            // Only scalar-replace literal initializers. Calls, nested expressions
-            // and their order of evaluation stay in the original constructor.
-            if (!item.value->is<Luau::AstExprConstantNumber>() && !item.value->is<Luau::AstExprConstantBool>() &&
-                !item.value->is<Luau::AstExprConstantString>() && !item.value->is<Luau::AstExprConstantNil>())
-                record.scalar = false;
-            if (record.scalar) record.values.push_back(item.value->location);
-            record.add(std::string(key->value.data, key->value.size), key->location,
-                       key->location.begin, key->location.begin, true);
+            const bool named = item.kind == Luau::AstExprTable::Item::Kind::Record;
+            record.add(stringKey(key), key->location, key->location.begin,
+                       named ? FieldEdit::NamedKey : FieldEdit::BracketKey, item.value);
         }
         return true;
     }
@@ -149,16 +175,28 @@ struct Records final : Luau::AstVisitor {
         return true;
     }
 
-    bool visit(Luau::AstExprIndexName* node) override {
-        auto* local = node->expr->as<Luau::AstExprLocal>();
-        if (!local || node->op != '.') return true;
+    bool access(Luau::AstExprLocal* local, const std::string& key, Luau::Location range) {
         auto it = records.find(local->local);
         if (it != records.end()) {
             // Keep the table as a shared object across closure boundaries.
             if (local->upvalue) it->second.scalar = false;
-            it->second.add(node->index.value, node->indexLocation, node->opPosition, local->location.begin, false);
+            it->second.add(key, range, local->location.end, FieldEdit::Access);
         }
-        return false; // the only child is the local that we just classified
+        return false; // the base is classified and a literal key has no children
+    }
+
+    bool visit(Luau::AstExprIndexName* node) override {
+        auto* local = node->expr->as<Luau::AstExprLocal>();
+        if (!local || node->op != '.') return true;
+        return access(local, node->index.value, node->location);
+    }
+
+    bool visit(Luau::AstExprIndexExpr* node) override {
+        auto* local = node->expr->as<Luau::AstExprLocal>();
+        auto* key = node->index->as<Luau::AstExprConstantString>();
+        // Recurse into dynamic indices so an observable base opts out.
+        if (!local || !key) return true;
+        return access(local, stringKey(key), node->location);
     }
 
     bool visit(Luau::AstStatFunction* node) override {
@@ -171,7 +209,7 @@ struct Records final : Luau::AstVisitor {
 };
 } // namespace
 
-std::string lowerPrivateRecords(const std::string& source) {
+std::string lowerPrivateRecords(const std::string& source, bool allowScalars) {
     if (source.find('{') == std::string::npos) return source;
     Luau::Allocator allocator;
     Luau::AstNameTable names(allocator);
@@ -189,11 +227,11 @@ std::string lowerPrivateRecords(const std::string& source) {
     struct Edit { size_t start, end; std::string text; };
     std::vector<Edit> edits;
     // A collision anywhere in the source just disables this optimization.
-    const bool canUseTemps = source.find("__lpRecord") == std::string::npos;
+    const bool canUseTemps = allowScalars && source.find("__lpRecord") == std::string::npos;
     for (const auto& entry : visitor.records) {
         const Record& record = entry.second;
         if (!record.privateOnly) continue;
-        bool scalar = canUseTemps && record.scalar && record.slots.size() == record.values.size();
+        bool scalar = canUseTemps && record.scalar && record.slots.size() == record.declarations;
         std::string prefix;
         if (scalar) {
             // Scalar replacement exposes constant expressions to Luau's own
@@ -203,30 +241,34 @@ std::string lowerPrivateRecords(const std::string& source) {
             if (start >= end || end > source.size()) return source;
             prefix = "__lpRecord" + std::to_string(start) + "_";
             std::string locals = "local ", values = " = ";
-            for (size_t i = 0; i < record.values.size(); ++i) {
-                const auto& value = record.values[i];
+            for (size_t i = 0; i < record.declarations; ++i) {
+                const auto& value = record.edits[i].initializer->location;
                 if (i) { locals += ","; values += ","; }
                 locals += prefix + std::to_string(i + 1);
                 size_t a = offset(value.begin), b = offset(value.end);
                 if (a >= b || b > end) return source;
-                values.append(source, a, b - a);
+                if (record.referenced.test(i + 1)) values.append(source, a, b - a);
+                else values += "nil";
             }
             edits.push_back({start, end, locals + values + " "});
         }
         for (const auto& field : record.edits) {
-            size_t start = offset(field.name.begin), end = offset(field.name.end);
+            size_t start = offset(field.range.begin), end = offset(field.range.end);
             if (end <= start || end > source.size()) return source;
             if (scalar) {
-                if (!field.declaration)
-                    edits.push_back({offset(field.base), end, prefix + std::to_string(field.slot)});
+                // A closing bracket can be immediately followed by a keyword.
+                if (field.kind == FieldEdit::Access)
+                    edits.push_back({start, end, prefix + std::to_string(field.slot) + " "});
                 continue;
             }
-            if (!field.declaration) {
-                size_t dot = offset(field.dot);
-                if (dot >= start || source[dot] != '.') return source;
-                edits.push_back({dot, dot + 1, "["});
+            if (field.kind == FieldEdit::Access) start = offset(field.baseEnd);
+            std::string slot = std::to_string(field.slot);
+            if (field.kind != FieldEdit::BracketKey) slot = "[" + slot + "]";
+            edits.push_back({start, end, slot});
+            if (field.initializer && !record.referenced.test(field.slot) && isStaticData(field.initializer)) {
+                auto value = field.initializer->location;
+                edits.push_back({offset(value.begin), offset(value.end), "nil"});
             }
-            edits.push_back({start, end, (field.declaration ? "[" : "") + std::to_string(field.slot) + "]"});
         }
     }
     if (edits.empty()) return source;

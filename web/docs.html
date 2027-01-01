@@ -70,8 +70,8 @@
       <table class="config-table">
         <thead><tr><th>Mode</th><th>Shape</th><th>When to use it</th></tr></thead>
         <tbody>
-          <tr><td>1</td><td>Single interpreter</td><td>Calls the generated interpreter directly.</td></tr>
-          <tr><td>2</td><td>VM with entry wrapper</td><td>The default. An extra function starts the same interpreter as Mode 1.</td></tr>
+          <tr><td>1</td><td>Compact VM</td><td>Includes only the handlers the program uses. Choose this for smaller files.</td></tr>
+          <tr><td>2</td><td>Full VM with entry wrapper</td><td>The default. Includes the entire handler set and rounds the stored size to 1 KiB blocks. This reduces clues about the program and makes files larger.</td></tr>
           <tr><td>hybrid</td><td>Encrypted payload + <code class="inline">loadstring</code></td><td>Loads source dynamically. Standard Roblox LocalScripts cannot use this mode.</td></tr>
         </tbody>
       </table>
@@ -82,9 +82,9 @@
       <h3>Virtualize</h3>
       <p>Your script is compiled and remapped onto a private instruction set, then run by an interpreter generated for that specific build.</p>
       <h3>Mutate</h3>
-      <p>The compiler drops unreachable code, unused constants and unused handlers. The opcode map varies between builds.</p>
+      <p>The compiler drops unreachable code and unused constants. The opcode map varies between builds. Mode 2 uses the full interpreter for every script.</p>
       <h3>Encode constants</h3>
-      <p>The VM reads numbers at startup and decodes strings as needed. The compiler can replace private table fields with numeric slots when only direct field accesses use the table.</p>
+      <p>The VM reads numbers at startup and decodes strings as needed. The compiler can remove private field names and unused settings when all accesses use known keys. Strings required by the script remain recoverable.</p>
       <h3>Integrity</h3>
       <p>Before running your code, the loader checks the payload length, checksums, instructions, branch targets and closure data. These checks detect damage. They cannot establish who published the file.</p>
     </section>

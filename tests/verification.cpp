@@ -132,6 +132,68 @@ void envelopeTests() {
     run(generate(effects), "trailing data");
 }
 
+void mode2Tests() {
+    // Different inputs below the same frame boundary must not change the
+    // verifier, candidate pairs or interpreter emitted for a given build.
+    size_t fileSize = 0;
+    for (auto build : {1u, seed, 0xffffffffu}) {
+        Transformer transformer(build);
+        Transformer::Options full;
+        full.vmHeads = 2;
+        auto compact = full;
+        compact.vmHeads = 1;
+        std::string runtime;
+        for (std::string source : {
+            "return 73", "print('Hello from FLY') return 73",
+            "local n=7 for i=1,11 do n+=i end return n",
+            "local n=70 local function add(x) n+=x end add(3) return n",
+            "local t={x=70} function t:get(x) return self.x+x end return t:get(3)",
+            "local n=0 for _,x in {8, 65} do if x>0 then n+=x end end return n"
+        }) {
+            require(compile(source).encoded.size() <= 1020, "fixture crossed a frame boundary");
+            const auto script = transformer.protect(source, full);
+            require(script == transformer.protect(source), "unexpected default VM");
+            if (!fileSize) fileSize = script.size();
+            require(script.size() == fileSize, "Mode 2 file size varied within a frame");
+            const auto start = script.find("local function verify(P,fn)");
+            require(start != std::string::npos, "verifier missing");
+            if (runtime.empty()) runtime = script.substr(start);
+            require(script.substr(start) == runtime, "Mode 2 specialized the runtime by program");
+            run(script);
+        }
+        auto small = transformer.protect("return 73", compact);
+        require(small.size() < fileSize, "Mode 1 lost compact output");
+        run(small);
+    }
+
+    Options options;
+    options.heads = 2;
+    auto p = fixture();
+    p.constants = {{FlyConstant::STRING, false, 0, {}}};
+    const size_t base = translator.encodeCustom({p}, 0).size();
+    for (size_t size : {1020, 1021, 2044, 2045}) {
+        p.constants[0].s.assign(size - base, 'a');
+        auto program = translator.encodeCustom({p}, 0);
+        require(program.size() == size, "incorrect boundary fixture");
+        auto script = generate(program, options);
+        const size_t expected = size <= 1020 ? 1024 : size <= 2044 ? 2048 : 3072;
+        require(script.find("if n~=" + std::to_string(expected) + " or n>") != std::string::npos,
+                "wrong Mode 2 frame size");
+        run(script);
+    }
+    auto program = compile("sideEffect = true return 73").encoded;
+    auto script = generate(program, options);
+    auto end = script.find("\")\nlocal n=buffer.len(e)");
+    require(end != std::string::npos && end >= 20 && script[end - 20] == '\\', "missing framed literal");
+    // Corruption of the last padding byte must be detected as well.
+    script[end - 17] = script[end - 17] == '0' ? '1' : '0';
+    run(script, "payload checksum");
+    program.data().push_back(0);
+    run(generate(program, options), "trailing data");
+    program.data().resize(program.size() - 2);
+    run(generate(program, options), "truncated payload");
+}
+
 void structuralTests() {
     FlyProto p = fixture();
     p.isvararg = 2;
@@ -309,7 +371,11 @@ return one.a * 10 + extra.b
     std::string crowded;
     for (int i = 0; i < 36; ++i)
         crowded += "local t" + std::to_string(i) + "={a=73,b=2,c=3,d=4,e=5,f=6}\n";
-    run(generate(compile(crowded + "return t35.a").encoded));
+    auto crowdedIR = compile(crowded + "return t35.a");
+    for (const auto& proto : crowdedIR.protos)
+        for (const auto& k : proto.constants)
+            require(k.type != FlyConstant::STRING, "private field leaked after register limit retry");
+    run(generate(crowdedIR.encoded));
 
     const std::string source = R"luau(--!strict
 local cache: {PrivateRate:number} = { PrivateRate = 3 }
@@ -337,8 +403,70 @@ return increment(58)
     require(visible, "observable key removed");
     run(source);
     run(generate(ir.encoded));
+    // Constant strings, including escapes, share a slot with their dot
+    // spelling. Reads through a closure preserve the original shared state.
+    const std::string captured = R"luau(
+local count = 0
+local function effect(i)
+    count = count * 10 + i
+    return i
+end
+local t = {["PrivateFieldRate"]=58, PrivateFieldNote="unused-internal-canary",
+           ["PrivateFieldOne"]=effect(1), PrivateFieldTwo=effect(2)}
+local function increment(x)
+    t["Private\x46ieldRate"] += x
+    return t.PrivateFieldRate
+end
+return increment(3) + count
+)luau";
+    auto capturedIR = compile(captured);
+    for (const auto& proto : capturedIR.protos)
+        for (const auto& k : proto.constants)
+            require(k.s.find("PrivateField") == std::string::npos && k.s != "unused-internal-canary",
+                    "captured record retained private data");
+    run(captured);
+    run(generate(capturedIR.encoded));
+    // With a fixed seed, changing only private names and discarded data
+    // must leave no trace anywhere in the delivered file.
+    auto settings = [](const std::string& key, const std::string& note) {
+        return "local t={['" + key + "']=70,Note='" + note + "',"
+               "Extra={labels={'" + note + "'},['" + key + "']=false}}\n"
+               "local function add(x) t." + key + "+=x return t['" + key + "'] end\n"
+               "return add(3)";
+    };
+    auto a = settings("Rate", "internal-label-8993");
+    auto b = settings("Adjustment", "different private note");
+    auto first = Transformer(seed).protect(a);
+    require(first == Transformer(seed).protect(b), "discarded settings affected the generated file");
+    run(a);
+    run(b);
+    run(first);
+    const std::string effects = R"luau(
+local n=0
+local function effect()
+    n+=1
+    return "x"
+end
+local t={used=71, ignored={{effect()}}, other={[effect()]=42}}
+return t.used+n
+)luau";
+    run(effects);
+    run(generate(compile(effects).encoded));
+    for (std::string body : {
+        "local t={Field=1}\nreturn t['Field']+72",
+        "local t={['Field']=1} return t.Field+72",
+        "local t={Field=true} return t['Field']and 73 or 0",
+        "local t={['']=2,['x\\0y']=71} return t['']+t['x\\000y']",
+        "local t={Field=1,['Field']=73} return t['Field']",
+        "local t={['x']=70} t['y']=3 return t.x+t.y",
+        "local t={['Field']=2,Unused=73} local alias=t return alias['Unused']",
+        "local t={['Field']=1,Unused=73} local k='Unused' return t[k]"
+    }) {
+        run(body);
+        run(generate(compile(body).encoded));
+    }
     for (std::string use : {
-        "return t", "local other=t return other.Field", "return t['Field']", "return t[key]",
+        "return t", "local other=t return other.Field", "return t['F'..suffix]", "return t[key]",
         "return t:Field()", "function t.Field() end", "function t:Field() end", "return #t",
         "for k in t do print(k) end", "return rawget(t, 'Field')", "return setmetatable(t,{})",
         "t={Field=44} return t.Field", "return function() return t end", "return {saved=t}",
@@ -346,7 +474,7 @@ return increment(58)
         std::string observable = "local t={Field=1}\n" + use;
         require(lowerPrivateRecords(observable) == observable, "unsafe record rewrite: " + use);
     }
-    for (std::string body : {"1,Field=2", "['Field']=1", "[2]=1,Field=2"}) {
+    for (std::string body : {"1,Field=2", "['F'..suffix]=1", "[2]=1,Field=2"}) {
         std::string mixed = "local t={" + body + "} return t.Field";
         require(lowerPrivateRecords(mixed) == mixed, "mixed key rewrite");
     }
@@ -406,6 +534,7 @@ return 73
 int main() {
     try {
         envelopeTests();
+        mode2Tests();
         structuralTests();
         livenessTests();
         layoutTests();

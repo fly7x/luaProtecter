@@ -12,6 +12,14 @@ The comment test covers lexer regressions. The VM test runs the original Luau pr
 
 The verification test builds valid programs and malformed fixtures using the same serializer. It exercises every shortened prefix of a small program, bad lengths, invalid tags, branch and capture boundaries, the execution budget, cache transitions, long jumps, and elimination of private settings. It requires either a numeric return marker or a specific diagnostic. The release signing test runs when Node is installed and uses ephemeral Ed25519 keys in a temporary directory.
 
+## Checking what Mode 2 discloses
+
+The verification test compares six small programs across three build seeds. Within one size range all files must have the same length. At a fixed seed the verifier, pair table and interpreter must match across different programs. The test also covers the two sides of the first two frame boundaries, damaged padding, trailing data and truncation.
+
+The private-record fixtures compare compiler constants and entire fixed-seed outputs. Changing only the private field names and discarded settings must leave the output identical. Additional fixtures check quoted keys, closures, aliases, computed indices, initializer side effects and crowded functions. The production API continues to pick a fresh seed for each request.
+
+For a separate behavior comparison, use a new, non-sensitive script that takes several inputs. Keep the source and expected results separate from the generated file. Compare outputs on additional inputs as well as the initial example. A matching printed message by itself does not verify the original implementation.
+
 ## Comparing performance
 
 Use the same input files with every build. The CLI defaults to Mode 2.

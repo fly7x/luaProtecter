@@ -14,7 +14,7 @@ public:
         bool polymorphic = true;
         bool virtualize = true;
         bool wholeScriptEncrypt = false; // hybrid path
-        int vmHeads = 1;                 // 1 = single, 2 = outer shell
+        int vmHeads = 2;                 // 1 = compact, 2 = full interpreter
         bool strictEnv = true;
         bool safeParse = true;
         uint64_t seed = 0;

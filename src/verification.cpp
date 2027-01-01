@@ -5,11 +5,17 @@
 #include <initializer_list>
 #include <ostream>
 #include <stdexcept>
+#include <string>
 
 namespace Protect {
 
 void emitVerifier(std::ostream& out, const OpcodeMap& map, const ProgramUsage* usage) {
-    auto opcode = [&](Op op) { return unsigned(map[size_t(op)]); };
+    // Keep the generated size independent of which opcode IDs happen to
+    // occur more than once in the verifier.
+    auto opcode = [&](Op op) {
+        unsigned id = map[size_t(op)];
+        return (id < 10 ? " " : "") + std::to_string(id);
+    };
     // The verifier runs once per prototype. A byte per word marks executable
     // instruction starts (1), jump destinations (2) and inline data (0).
     out << R"luau(local function verify(P,fn)

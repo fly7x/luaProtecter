@@ -27,11 +27,18 @@ Compiler::Result Compiler::compile(const std::string& source) const {
     size_t bytecodeSize = 0;
     char* compiled = luau_compile(lowered.data(), lowered.size(), &options, &bytecodeSize);
 
-    // Scalar replacement can increase the number of locals in a large
-    // function. Retry the original input on compiler limits or a diagnostic.
+    // Scalar replacement can exhaust Luau's local register budget. Retry
+    // with slots first so a crowded function needn't expose private names.
     if (lowered != source && (!compiled || !bytecodeSize || compiled[0] == 0)) {
-        std::free(compiled);
-        compiled = luau_compile(source.data(), source.size(), &options, &bytecodeSize);
+        const auto slots = Protect::lowerPrivateRecords(source, false);
+        if (slots != lowered && slots != source) {
+            std::free(compiled);
+            compiled = luau_compile(slots.data(), slots.size(), &options, &bytecodeSize);
+        }
+        if (!compiled || !bytecodeSize || compiled[0] == 0) {
+            std::free(compiled);
+            compiled = luau_compile(source.data(), source.size(), &options, &bytecodeSize);
+        }
     }
 
     if (!compiled || bytecodeSize == 0) {

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <iomanip>
 #include <stdexcept>
 #include <unordered_set>
 #include <sstream>
@@ -36,6 +37,26 @@ constexpr OpPair pairs[] = {
 constexpr size_t cacheLimit = 1024;
 constexpr size_t normalCount = size_t(Op::COUNT);
 constexpr size_t numPairs = sizeof(pairs) / sizeof(pairs[0]);
+
+// Mode 2 stores the exact byte count inside the checked data. Only a
+// multiple of frameUnit is visible in the generated length check.
+constexpr size_t frameUnit = 1024;
+constexpr size_t frameSize(size_t n) {
+    return (n + sizeof(uint32_t) + frameUnit - 1) / frameUnit * frameUnit;
+}
+
+void frameProgram(std::vector<uint8_t>& bytes) {
+    const auto length = uint32_t(bytes.size());
+    bytes.resize(frameSize(length), 0);
+    for (unsigned i = 0; i < 4; ++i)
+        bytes[bytes.size() - 4 + i] = uint8_t(length >> (8 * i));
+}
+
+std::string hexWord(uint32_t word) {
+    char text[9];
+    std::snprintf(text, sizeof(text), "%08x", word);
+    return text;
+}
 } // namespace
 
 Virtualizer::Virtualizer(uint32_t seed) : seed_(seed ? seed : 0xA341316Cu) {}
@@ -66,9 +87,11 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob) co
 }
 
 std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
-                                               const Options& options, const ProgramUsage* usage) const {
-    // Only emit implementations that the compiler actually used. Tests that
-    // feed raw serializer fixtures use the complete interpreter.
+                                               const Options& options, const ProgramUsage* profile) const {
+    // A specialized handler set, verifier and pair table disclose which
+    // operations the application uses. Only compact Mode 1 specializes.
+    const bool full = options.heads > 1;
+    const ProgramUsage* usage = full ? nullptr : profile;
     // Dispatch directly on the same byte values used by the assembler.
     // Neither path needs a second lookup or a normalized instruction cache.
     const OpcodeMap map = makeOpcodeMap(seed_);
@@ -86,7 +109,7 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
     std::sort(active.begin(), active.end(), [](auto a, auto b) { return a.id < b.id; });
 
     const auto& rawIn = encryptedBlob.data();
-    if (rawIn.size() < 16 || rawIn.size() - 16 > MAX_PAYLOAD_BYTES)
+    if (rawIn.size() <= 16 || rawIn.size() - 16 > MAX_PAYLOAD_BYTES)
         throw std::runtime_error("invalid VM envelope size");
     auto header = [&](size_t i) {
         return uint32_t(rawIn[i]) | (uint32_t(rawIn[i+1]) << 8) |
@@ -97,6 +120,7 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
         throw std::runtime_error("invalid VM envelope");
     std::vector<uint8_t> bytes(rawIn.begin() + 16, rawIn.end());
     decryptBlock(bytes, seed_);
+    if (full) frameProgram(bytes);
     const uint32_t s = seed_;
     uint32_t st = mix32(s ^ 0xA5A5A5A5u);
     uint32_t sum = 0;
@@ -114,33 +138,32 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
         sum2 = mix32(sum2);
     }
 
-    int heads = (options.heads <= 1) ? 1 : 2;
     const bool watchdog = options.watchdog;
     const uint64_t stop = watchdog ? uint64_t(options.stepLimit) + 1 : 0;
     // Avoid collisions between the private names within a build.
     std::unordered_set<std::string> names;
     auto hid = [&](uint32_t tag) {
-        uint32_t h = mix32(s ^ sum ^ tag ^ 0x811C9DC5u);
-        char buf[16];
+        uint32_t h = mix32(s ^ (full ? 0 : sum) ^ tag ^ 0x811C9DC5u);
+        std::string name;
         do {
-            std::snprintf(buf, sizeof(buf), "_%x", h++);
-        } while (!names.emplace(buf).second);
-        return std::string(buf);
+            name = "_" + hexWord(h++);
+        } while (!names.emplace(name).second);
+        return name;
     };
 
     const std::string nJoin = hid(40), nParse = hid(42);
     const std::string nEnv = hid(50), nOpen = hid(52), nKn = hid(53);
     const std::string nX = hid(60), nMain = hid(61);
-    uint32_t buildId = mix32(s ^ sum ^ 0xF1F0F1F0u);
+    const auto buildId = hexWord(mix32(s ^ sum ^ 0xF1F0F1F0u));
 
     std::ostringstream o;
 
     o << "--[[\n"
          "  ╔══════════════════════════════════════════╗\n"
-         "  ║          FŁÝ  ·  FLYX  Protection         ║\n"
-         "  ║   Custom VM  ·  verified bytecode  ·  v5  ║\n"
-         "  ║   Build " << std::hex << (buildId & 0xFFFFFFFFu) << std::dec
-      << "  ·  do not redistribute      ║\n"
+         "  ║         FŁÝ  ·  FLYX  Protection         ║\n"
+         "  ║   Custom VM · verified bytecode · v5.1   ║\n"
+         "  ║   Build " << buildId
+      << " · do not redistribute   ║\n"
          "  ╚══════════════════════════════════════════╝\n"
          "]]\n";
 
@@ -160,8 +183,8 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
          "end\n";
 
     // A single binary string avoids building several large Luau number
-    // arrays. Use fixed-width escapes so adjacent digits cannot join them.
-    o << "local function fault(kind,pc) error(\"FLYX " << std::hex << buildId << std::dec
+    // arrays. In Mode 2 each byte always occupies four source characters.
+    o << "local function fault(kind,pc) error(\"FLYX " << buildId
       << " \"..kind..(if pc then \" at word \"..pc else \"\"),0) end\n"
          "if not buffer or not table.freeze then fault(\"Luau buffer and table.freeze required\") end\n"
          "local freeze=table.freeze\n"
@@ -171,22 +194,23 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
     for (size_t i = 0; i < bytes.size(); ++i) {
         unsigned char value = bytes[i];
         if (i && i % 64 == 0) o << "\\z\n";
-        if (value >= 33 && value <= 126 && value != '\\' && value != '"')
+        if (!full && value >= 33 && value <= 126 && value != '\\' && value != '"')
             o << char(value);
         else
             o << '\\' << char('0' + value / 100) << char('0' + value / 10 % 10) << char('0' + value % 10);
     }
     o << "\")\n"
          "local n=buffer.len(e)\n"
-         "if n~=" << bytes.size() << " or n>" << MAX_PAYLOAD_BYTES << " then fault(\"payload length\") end\n"
+         "if n~=" << bytes.size() << " or n>" << (full ? frameSize(MAX_PAYLOAD_BYTES) : MAX_PAYLOAD_BYTES)
+      << " then fault(\"payload length\") end\n"
          "local a,b=0,0x811C9DC5\n"
          "for i=0,n-1 do\n"
          "local c=buffer.readu8(e,i)\n"
          "a=bit32.bxor(a+c+bit32.lshift(a,3),bit32.rshift(a,5))\n"
          "b=mix32(bit32.bxor(b,c+i*0x01000193))\n"
          "end\n"
-         "if a~=" << sum << " or b~=" << sum2 << " then fault(\"payload checksum\") end\n"
-         "local st=mix32(bit32.bxor(" << s << ",0xA5A5A5A5))\n"
+         "if a~=0x" << hexWord(sum) << " or b~=0x" << hexWord(sum2) << " then fault(\"payload checksum\") end\n"
+         "local st=mix32(bit32.bxor(0x" << hexWord(s) << ",0xA5A5A5A5))\n"
          "for i=0,n-1 do\n"
          "local k=bit32.band(bit32.bxor(st,bit32.rshift(st,8),bit32.rshift(st,16)),255)\n"
          "local c=buffer.readu8(e,i) buffer.writeu8(e,i,bit32.bxor(c,k))\n"
@@ -198,8 +222,17 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
 
     emitVerifier(o, map, usage);
     o << "local function " << nParse << "(t)\n"
-      << R"luau(local size,p=buffer.len(t),0
-local function need(n)
+         "local size,p=buffer.len(t),0\n";
+    if (full) {
+        // The literal size and both checksums were already checked. Reject
+        // surplus frames, nonzero padding and out-of-bounds inner lengths.
+        o << "local last=size-4\n"
+             "size=buffer.readu32(t,last)\n"
+             "if size<1 or size>" << MAX_PAYLOAD_BYTES << " or size>last or last-size>=" << frameUnit
+          << " then fault(\"frame length\") end\n"
+             "for i=size,last-1 do if buffer.readu8(t,i)~=0 then fault(\"frame padding\") end end\n";
+    }
+    o << R"luau(local function need(n)
     if n>size-p then fault("truncated payload") end
 end
 local function u8()
@@ -217,7 +250,7 @@ end
 )luau"
          "if u32()~=" << FLY_MAGIC << " then fault(\"format\") end\n"
          "local bseed=u32()\n"
-         "if bseed~=" << s << " then fault(\"build mismatch\") end\n"
+         "if bseed~=0x" << hexWord(s) << " then fault(\"build mismatch\") end\n"
          "if u8()~=" << int(VM_VERSION) << " then fault(\"unsupported version\") end\n"
          "local nproto,mainId=u32(),u32()\n"
          "if nproto<1 or nproto>" << MAX_PROTOS << " or mainId~=nproto-1 then fault(\"prototype header\") end\n"
@@ -433,7 +466,7 @@ local remaining=4096
     o << "local joins={";
     for (size_t i = 0; i < numPairs; ++i)
         if (enabledPair(i))
-            o << "[" << opcode(pairs[i].first) * 256 + opcode(pairs[i].second) << "]=" << 256 + i << ",";
+            o << "[" << std::setw(5) << opcode(pairs[i].first) * 256 + opcode(pairs[i].second) << "]=" << 256 + i << ",";
     o << "}\n";
     o << R"luau(local function operands(proto)
     if proto.state.ops then return proto.state.ops end
@@ -759,7 +792,7 @@ while true do
          "return " << nX << "(P,E,P[mainId+1],{})()\n"
          "end\n";
 
-    if (heads == 2)
+    if (full)
         o << "return (function() return " << nMain << "() end)()\n";
     else
         o << "return " << nMain << "()\n";
