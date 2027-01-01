@@ -11,6 +11,7 @@ add_subdirectory(third_party/luau)
 
 add_library(protector_core STATIC
     src/compiler.cpp
+    src/private_data.cpp
     src/transformer.cpp
     src/comments.cpp
     src/obfuscator.cpp
@@ -70,8 +71,12 @@ if(BUILD_TESTING)
     add_test(NAME vm_october_output COMMAND ${CMAKE_COMMAND}
         -DRUNNER=$<TARGET_FILE:differential_tests> -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/october.cmake)
 
-    # Keep later Luau compatibility tests visible. The unmodified October
-    # release fails these checks too. See tests/README.md for the comparison.
+    foreach(case private_records public_records calculations privacy rejection)
+        add_test(NAME vm_${case} COMMAND differential_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests ${case})
+        set_tests_properties(vm_${case} PROPERTIES TIMEOUT 120)
+    endforeach()
+
+    # The original October build failed these seven regression checks.
     add_test(NAME vm_semantics COMMAND runtime_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/semantics.luau)
     add_test(NAME vm_large COMMAND runtime_tests large)
     add_test(NAME vm_recursion COMMAND runtime_tests recursion)

@@ -1,47 +1,50 @@
 #include "compiler.hpp"
-#include "luacode.h"
-#include "Luau/Bytecode.h"
-#include <cstring>
-#include <cstdlib>
-#include <cstdint>
+#include "private_data.hpp"
 
-Compiler::Result Compiler::compile(const std::string& source) const {
-    Result result;
+#include "Luau/BytecodeBuilder.h"
+#include "Luau/Compiler.h"
+#include "Luau/Parser.h"
+
+static Compiler::Result compileProgram(const std::string& source, bool inlineHelpers) {
+    Compiler::Result result;
     if (source.empty()) {
         result.error = "Source is empty";
         return result;
     }
 
-    lua_CompileOptions options{};
+    Luau::Allocator arena;
+    Luau::AstNameTable names(arena);
+    auto parsed = Luau::Parser::parse(source.data(), source.size(), names, arena);
+    auto diagnostic = [&](const auto& e) {
+        result.error = ":" + std::to_string(e.getLocation().begin.line + 1) + ": " + e.what();
+    };
+    if (!parsed.errors.empty()) {
+        diagnostic(parsed.errors.front());
+        return result;
+    }
+
+    Luau::CompileOptions options;
     options.optimizationLevel = 1;
     options.debugLevel = 0;
     options.typeInfoLevel = 0;
     options.coverageLevel = 0;
 
-    size_t bytecodeSize = 0;
-    char* compiled = luau_compile(source.data(), source.size(), &options, &bytecodeSize);
-
-    if (!compiled || bytecodeSize == 0) {
-        result.error = "Luau compile returned nothing";
-        if (compiled) std::free(compiled);
-        return result;
+    try {
+        Protect::minimizePrivateData(parsed.root, arena, inlineHelpers);
+        Luau::BytecodeBuilder builder;
+        Luau::compileOrThrow(builder, parsed, names, options);
+        const auto& bytes = builder.getBytecode();
+        result.bytecode = Bytecode(std::vector<uint8_t>(bytes.begin(), bytes.end()));
+        result.success = true;
+    } catch (const Luau::CompileError& error) {
+        // Inlining can exhaust Luau's per-function local/register budget.
+        // Retry on a fresh AST without inlining, still minimizing private data.
+        if (inlineHelpers) return compileProgram(source, false);
+        diagnostic(error);
     }
-
-    unsigned char version = static_cast<unsigned char>(compiled[0]);
-    bool looksLikeBytecode = version >= LBC_VERSION_MIN && version <= LBC_VERSION_MAX;
-
-    if (!looksLikeBytecode) {
-        // Luau prefixes diagnostics with a zero byte, which truncates what().
-        result.error.assign(compiled + (version == 0 ? 1 : 0), compiled + bytecodeSize);
-        std::free(compiled);
-        return result;
-    }
-
-    result.bytecode = Bytecode(std::vector<uint8_t>(
-        reinterpret_cast<uint8_t*>(compiled),
-        reinterpret_cast<uint8_t*>(compiled) + bytecodeSize
-    ));
-    result.success = true;
-    std::free(compiled);
     return result;
+}
+
+Compiler::Result Compiler::compile(const std::string& source) const {
+    return compileProgram(source, true);
 }

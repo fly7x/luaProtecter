@@ -129,6 +129,92 @@ int compare(const std::string& src, const std::string& name, const std::string& 
     return total;
 }
 
+Translator::Result translate(const std::string& input, uint32_t seed) {
+    auto compiled = Compiler().compile(removeComments(input, true));
+    if (!compiled.success) throw std::runtime_error(compiled.error);
+    auto ir = Translator(seed).translate(compiled.bytecode);
+    if (!ir.success) throw std::runtime_error(ir.error);
+    return ir;
+}
+
+void privacy(const std::string& source) {
+    std::string renamed = source;
+    for (auto from : {std::string("Internal"), std::string("Discarded"), std::string("removed")}) {
+        for (size_t at = renamed.find(from); at != std::string::npos; at = renamed.find(from, at + 1))
+            renamed.replace(at, from.size(), "CompletelyDifferent");
+    }
+    const std::string folded = "local function fee(x) return (x*331+1231)%7993 end return fee(6)";
+    for (uint32_t seed : {1u, 0x5acd5a13u, 0xffffffffu}) {
+        const auto original = translate(source, seed);
+        if (original.encoded.data() != translate(renamed, seed).encoded.data())
+            throw std::runtime_error("private edits changed the compiled program");
+        for (const auto& proto : original.protos)
+            for (const auto& constant : proto.constants)
+                if (constant.s.find("Internal") != std::string::npos ||
+                    constant.s.find("Discarded") != std::string::npos ||
+                    constant.s.find("removed") != std::string::npos)
+                    throw std::runtime_error("private constant retained");
+        if (translate(folded, seed).encoded.data() != translate("return 3217", seed).encoded.data())
+            throw std::runtime_error("constant helper was retained");
+        for (int mode : {1, 2}) {
+            Transformer::Options options;
+            options.vmHeads = mode;
+            Transformer tool(seed);
+            if (tool.protect(source, options) != tool.protect(renamed, options))
+                throw std::runtime_error("private edits changed the generated script");
+        }
+    }
+    std::cout << "Private fields, unused data and arithmetic helper elimination passed\n";
+}
+
+void rejection() {
+    constexpr uint32_t seed = 97;
+    const auto original = translate("return 314", seed);
+    int count = 0;
+    auto reject = [&](const std::string& src) {
+        try {
+            execute(src, "damaged");
+        } catch (const std::runtime_error& e) {
+            if (std::string(e.what()) != "damaged invalid VM package") throw;
+            ++count;
+            return;
+        }
+        throw std::runtime_error("bad VM input accepted");
+    };
+    for (int mode : {1, 2}) {
+        Virtualizer::Options options;
+        options.heads = mode;
+        auto build = [&](const Bytecode& bytes) {
+            return Virtualizer(seed).emitVirtualizedScript(Obfuscator(seed).obfuscate(bytes), options);
+        };
+        auto src = build(original.encoded);
+        if (execute(src, "valid").returns != execute("return 314", "plain").returns)
+            throw std::runtime_error("missing valid fixture result");
+        // Single accidental digit change in the first emitted data array.
+        const size_t start = src.find("={", src.find("end)()\n"));
+        if (start == std::string::npos) throw std::runtime_error("missing fixture array");
+        char& digit = src.at(start + 2);
+        digit = digit == '1' ? '2' : '1';
+        reject(src);
+
+        for (size_t n = 1; n < original.encoded.size(); ++n) {
+            auto cut = original.encoded;
+            cut.data().resize(n);
+            reject(build(cut));
+        }
+        auto extra = original.encoded;
+        extra.data().push_back(0);
+        reject(build(extra));
+        auto stale = original.encoded;
+        stale.data()[8] = 3;
+        reject(build(stale));
+        auto self = original.protos;
+        self[0].childProtos.push_back(0);
+        reject(build(Translator(seed).encodeCustom(self, 0)));
+    }
+    std::cout << count << " damaged fixtures rejected\n";
+}
+
 void environment() {
     const std::string host = R"(
 hostScriptToken="host only"
@@ -180,7 +266,7 @@ int main(int argc, char** argv) {
             std::cerr << e.what() << '\n';
         }
     };
-    for (std::string name : {"scoring", "edge_cases", "semantics"})
+    for (std::string name : {"scoring", "edge_cases", "semantics", "private_records", "public_records", "calculations"})
         test(name, [&] { compare(read(root + name + ".luau"), name); });
     test("constructors", [] {
         // Simulate the engine's type tags. The constructor must see the
@@ -201,6 +287,8 @@ ColorSequence={new=function(t) return t end}
 NumberSequence={new=function(t) assert(t[2]~="invalid") return t end}
 )");
     });
+    test("privacy", [&] { privacy(read(root + "private_records.luau")); });
+    test("rejection", rejection);
     test("environment", environment);
     return ran == 0 || failures ? 1 : 0;
 }

@@ -84,9 +84,9 @@
       <h3>Mutate</h3>
       <p>The opcode map varies between builds. Both VM modes include the full interpreter. They use October’s compiler settings and ignore <code class="inline">--!optimize</code> and <code class="inline">--!native</code> comments.</p>
       <h3>Encode constants</h3>
-      <p>The VM reads numbers at startup and decodes strings as needed. Field names, unused settings and strings can remain recoverable.</p>
+      <p>The compiler can remove unused settings and replace private field names with numeric slots. It keeps keys when other code can observe them. Logic and values the client needs can still be recovered.</p>
       <h3>Integrity</h3>
-      <p>The loader checks payload checksums and some size limits. The interpreter periodically checks a sample of instructions. These checks can miss changes and cannot establish who published the file.</p>
+      <p>The loader checks the payload, format and sizes before execution. The interpreter freezes program data and periodically checks a sample of instructions. These checks can catch corruption. They cannot establish who published the file.</p>
     </section>
 
     <section class="doc-section" id="api">
@@ -121,8 +121,8 @@ Content-Type: application/json
       <ul>
         <li><strong>Missing code</strong> — the request needs a non-empty <code class="inline">code</code> (or <code class="inline">source</code>) field, or the API returns an error immediately.</li>
         <li><strong>Request format</strong> — send a flat JSON object with string fields and a Content-Length. The server accepts up to 16 MiB of request body and 64 KiB of headers. The CLI avoids HTTP upload limits.</li>
-        <li><strong>VM limits</strong> — up to 512 functions, 500,000 instruction and data words, 100,000 constants, 4 MiB of string data and 8 MiB of serialized payload. A function can use up to 250,000 words and 10,000 constants. A single string can hold up to 100,000 bytes.</li>
-        <li><strong>Instruction budget</strong> — a VM call stops without an error when it exceeds 50 million instructions. Time in native functions and other calls has a separate cost.</li>
+        <li><strong>VM limits</strong> — up to 512 functions, 500,000 instruction and data words, 100,000 constants, 4 MiB of string data and 8 MiB of serialized payload. A function can use up to 250,000 words and 10,000 constants. A single string can hold up to 100,000 bytes. A jump that exceeds the signed 16-bit range after translation causes a build error.</li>
+        <li><strong>Instruction budget</strong> — a VM call raises an error if it exceeds 50 million instructions. Time in native functions and other calls has a separate cost.</li>
         <li><strong>Unknown mode values</strong> fall back to Mode 2. The API also accepts the existing mode aliases.</li>
       </ul>
     </section>
@@ -130,13 +130,13 @@ Content-Type: application/json
     <section class="doc-section" id="faq">
       <h2>FAQ</h2>
       <h3>Does protected output run differently from the original?</h3>
-      <p>The October VM adds runtime work, especially in loops and frequent callbacks. It can change variable argument counts, table initialization and sequence constructor arguments. Deep recursion may fail earlier. Test results and timing in Studio.</p>
+      <p>The October VM adds runtime work, especially in loops and frequent callbacks. Inlining small calculations changes stack traces. Test results and timing in Studio.</p>
       <h3>Is obfuscation reversible?</h3>
       <p>Yes. A reader can reconstruct client behavior even when the original comments and variable names are gone.</p>
       <h3>Do I need anything installed to run the output?</h3>
       <p>Modes 1 and 2 run in Roblox Luau without separate libraries.</p>
       <h3>Which globals can a protected script use?</h3>
-      <p>The October VM can read globals from its host, request Roblox services at startup and write to the surrounding environment. Run only code you trust.</p>
+      <p>The VM exposes a fixed set of Luau and Roblox globals. Assignments stay local to the script. Service aliases load on first use. Custom host globals, environment accessors and dynamic loaders are unavailable. Roblox objects, shared tables and modules still carry their usual permissions. Run only code you trust.</p>
       <h3>Which mode should I start with?</h3>
       <p>Start with Mode 2 for Roblox LocalScripts. It runs locally without downloading code or calling <code class="inline">loadstring</code>.</p>
     </section>

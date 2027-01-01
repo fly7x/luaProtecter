@@ -170,8 +170,7 @@ std::string Transformer::protect(const std::string& source) const {
     return protect(source, opts);
 }
 
-// The October loader can silently stop on oversized programs. Keep the
-// existing build limits outside the emitter so accepted output is unchanged.
+// Check per-function and aggregate limits before generating a LocalScript.
 static void checkProgramSize(const Translator::Result& program) {
     if (program.protos.size() > 512)
         throw std::runtime_error("too many functions for the generated VM");
@@ -225,7 +224,6 @@ std::string Transformer::protect(const std::string& source, const Options& optio
     Protect::Virtualizer::Options vopts;
     vopts.heads = (options.vmHeads <= 1) ? 1 : 2;
     vopts.watchdog = true;
-    vopts.strictEnv = false;
     vopts.safeParse = options.safeParse;
     vopts.dense = true;
 

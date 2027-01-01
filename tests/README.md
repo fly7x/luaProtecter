@@ -1,12 +1,19 @@
-# October VM rollback and Luau tests
+# October VM 6 and Luau tests
 
-The generated interpreter, translator, instruction set, bytecode and obfuscator match [82dbbf3](https://github.com/fly7x/luaProtecter/commit/82dbbf33e15a9decb13786e0de0b6f78c3a6dd06). Both modes include the same interpreter. Mode 2 adds an entry wrapper and remains the default. Hybrid still needs dynamic loading.
+This release builds on the [October rollback](https://github.com/fly7x/luaProtecter/commit/1baef3efa3831a46b400a734c78fa1f73e013a74) of [82dbbf3](https://github.com/fly7x/luaProtecter/commit/82dbbf33e15a9decb13786e0de0b6f78c3a6dd06). Mode 2 remains the default and wraps the same full interpreter as Mode 1. Hybrid still requires a dynamic loader. Existing files carry their original interpreter. Generate a new file to use these changes.
 
-The rollback retains the official Luau lexer, compiler error messages, build size checks, HTTP request handling, browser cancellation and optional offline release signing. The VM path ignores `--!optimize` and `--!native` comments as October did. Passing these through to the compiler could break the scoring script. It preserves `--!strict`, string contents and token boundaries. The public API still chooses a new seed for each request.
+## What leaves the compiler
 
-## Test results
+- [Private data](../src/private_data.cpp) tracks local bindings, aliases, direct calls and simple table factories. With a closed set of known uses, the compiler can replace named fields with numeric slots, fold literal reads including nested settings, and drop unused static data. An unknown use, observable table key, reassignment or escape can prevent the transformation. Do not rely on any individual field being removed.
+- The same pass can remove unused local functions and inline small calculations. Inlining may change stack traces. The compiler retries without inlining on Luau compilation errors.
+- [Translation](../src/translator.cpp) emits referenced constants and child functions, shares identical numbers and strings within each function, and preserves floating-point bit patterns. The VM path still uses the official lexer, preserves string contents and ignores optimization and native mode directives.
+- [Runtime](../src/virtualizer.cpp) retains the October payload layout in four parts, build-specific opcode map, full handler set, checksums and sampled checks. Format 6 adds explicit upvalue closing, generic loop preparation and the loop result count. Loader and bytecode must match. The loader freezes program tables and reports malformed package errors. Sampled checks can miss corruption. They do not establish publisher identity.
 
-Build with the pinned Luau submodule. The full test run includes the known differences below and returns a nonzero status.
+The reader of a standalone file has the logic needed to run it. Removing source data limits what travels with the script. Readers can still infer formulas, reconstruct behavior and observe values used at runtime. No resistance time was measured. Keep credentials and decisions requiring trust out of LocalScripts.
+
+## Running the checks
+
+Use the pinned Luau submodule. Node enables the release-signature and web request checks.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
@@ -14,28 +21,30 @@ cmake --build build --target luaProtecter comment_tests runtime_tests differenti
 ctest --test-dir build --output-on-failure
 ```
 
-Nine checks passed and seven failed in the full local Release run with Node installed. Use `ctest --test-dir build -L v5_compatibility --output-on-failure` to see the seven comparisons separately. All seven failed at the same first assertion or error when linked against an independent build of October. The first failure can prevent later assertions in the same test from running.
+The local Release suite and a separate AddressSanitizer and UndefinedBehaviorSanitizer build with leak detection each passed 21/21 tests. The seven comparisons under `ctest --test-dir build -L v5_compatibility` all failed on the October rollback. They now pass with corrected nil and variable result handling, temporary register reuse, closure lifetimes, loop handling, recursive calls and global bindings. The tests include the 10,000-call fixture and simulated sequence constructors. The earlier v5 verifier test in [v5/verification.cpp](v5/verification.cpp) still requires its own [v5 checkout](https://github.com/fly7x/luaProtecter/tree/be08bcdfa1c90f71b8bc776277ce084bd864f7bd).
 
-| Check | Observed behavior on October and the rollback |
-| --- | --- |
-| `vm_semantics`, `diff_semantics` | A call with nil values returned the wrong variable argument count. |
-| `vm_large` | A table literal produced incorrect fields in a function with many constants. |
-| `vm_recursion` | The VM exhausted the stack during 10,000 recursive calls. |
-| `diff_edge_cases` | The combined fixture raised an assertion. The specific source assertion remains unidentified. |
-| `diff_constructors` | A simulated sequence constructor received a different argument table. |
-| `diff_environment` | The loader accessed the simulated host at startup. The October VM can also read and write host globals. |
+- `vm_privacy` changes private names and unused data and requires identical translated programs and generated files with fixed seeds. It also compares a constant calculation with its literal result. Production requests still choose fresh seeds.
+- The scoring, record and calculation checks compare prints and return values with plain Luau across two modes, three seeds and five source headers. The scoring transcript includes 147 and 132, verification values 24922 and 24367, and all six history entries.
+- `vm_october_output` pins both complete format 6 scoring files at seed 1. The old fingerprints are recorded at the rollback commit. Behavioral comparisons run separately.
+- `vm_rejection` rejects 114 damaged samples across both modes, covering a changed data digit, truncations, trailing data, an old format version and a cyclic child reference. This is a sample of invalid inputs. It does not establish complete bytecode validation.
+- The HTTP smoke test outside CTest passed 18 benchmark cases with 2,500 callbacks in each of the default, explicit Mode 1 and explicit Mode 2 runs using mocked Roblox services. The original Instance argument error and actual Studio behavior remain unverified.
 
-The passing checks cover comment handling, a hot loop with large field indices, binary strings, input diagnostics and limits, the complete scoring transcript, October output, HTTP requests, offline release signatures and browser request handling. The last two require Node. The verifier test in [v5/verification.cpp](v5/verification.cpp) depends on the removed v5 serializer and verifier. Run that test in a checkout of [be08bcd](https://github.com/fly7x/luaProtecter/tree/be08bcdfa1c90f71b8bc776277ce084bd864f7bd) with its matching CMake configuration.
+The following counts come from the translator before packaging, using seed 1 and the same input for each comparison.
 
-The scoring check compares prints and return values against plain Luau across two modes, three seeds and five source headers. It checks scores 147 and 132, verification values 24922 and 24367, and all six history entries. The October output check compares the entire generated file for seed 1 in each mode with reference hashes from 82dbbf3.
+| Fixture | Version | Functions | Code and auxiliary words | Constant slots | Distinct strings | Serialized bytes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| private_records | October rollback | 8 | 218 | 67 | 17 | 1924 |
+| private_records | VM 6 | 5 | 100 | 13 | 1 | 632 |
+| scoring | October rollback | 5 | 212 | 69 | 21 | 1741 |
+| scoring | VM 6 | 4 | 195 | 37 | 15 | 1329 |
 
-A separate local comparison matched 36 of 36 generated files byte for byte using `scoring`, `active`, `callbacks`, `semantics`, `edge_cases` and `runtime`, both modes and seeds 1, 0x5acd5a13 and 0xffffffff. The reference used the same Luau submodule and explicitly selected the mode. This tests output parity only. A separate mock of Roblox services passed 18 benchmark cases and 2,500 callbacks with default mode, explicit Mode 1 and explicit Mode 2. Studio performance and the reported trading build remain unverified.
+## Compatibility and limits
 
-In a 16-round local comparison using `measure.py`, the median four-update batch took 0.028 ms in plain Luau, 0.723 ms in v5.2 and 20.793 ms after rollback. This measures a simulated workload without rendering or scheduling. Actual frame times depend on the device and experience.
+The VM gives each script its own global table with selected Luau and Roblox bindings. Services load on demand. Custom host globals, environment accessors and dynamic loaders are unavailable. Shared objects, Roblox modules and services still carry their real permissions. Run only trusted code. Signed 16-bit jump overflow now fails the build. The per-call instruction limit raises an error. Deep recursion and large result lists can still exhaust memory.
 
-## Client limits
+In a separate exploratory run of 25 Luau conformance files under a restricted local harness, eight completed on plain Luau. All eight also completed with Mode 2, including a retry of the sort test with a longer timeout. The other 17 failed even on plain Luau in this harness, which lacks some host functions and test setup. The protected upstream pcall stress test hit the harness memory limit of 768 MiB. These results do not establish general compatibility.
 
-Both builds ship the logic needed to execute the script. A file match or a successful benchmark cannot measure resistance to reconstruction. October uses checksums and sampled instruction checks. It lacks v5.2's complete program verifier and restricted global bindings. Use only trusted input and keep credentials and authoritative decisions out of client code. Already generated scripts retain their own VM until regenerated.
+In a local 16-round comparison of the active fixture, four simulated UI updates took a median 0.028 ms in plain Luau, 21.023 ms with the October rollback and 6.266 ms with VM 6. The median VM 6 startup took 1.279 ms and the peak Luau allocation was about 913 KiB. These figures exclude Roblox rendering and scheduling. The simulated workload still has substantial overhead.
 
 ## Comparing performance
 

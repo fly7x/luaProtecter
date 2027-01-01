@@ -10,6 +10,9 @@ namespace Protect {
 constexpr uint32_t FLY_MAGIC  = 0x33594C46u; // 'FLY3' LE
 constexpr uint32_t LPR2_MAGIC = 0x3252504Cu; // 'LPR2' LE
 
+// The two new VM instructions and loop variable count require a paired loader.
+constexpr uint8_t VM_VERSION = 6;
+
 enum class Op : uint8_t {
     MOVE = 0,
     LOADK = 1,
@@ -59,7 +62,9 @@ enum class Op : uint8_t {
     JUNK = 45,
     SUPER_GETK = 46,
     SUPER_CALLK = 47,
-    COUNT = 48
+    CLOSEUPVALS = 48,
+    FORGPREP = 49,
+    COUNT = 50
 };
 
 inline uint32_t packABC(uint8_t op, uint8_t a, uint8_t b, uint8_t c) {

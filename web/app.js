@@ -16,9 +16,9 @@ function updateHint() {
     if (m === "hybrid") {
         modeHint.textContent = "mode: hybrid · encrypted payload · loadstring · POST /api/obfuscate";
     } else if (m === "1") {
-        modeHint.textContent = "Mode 1 · October VM · POST /api/obfuscate";
+        modeHint.textContent = "Mode 1 · October VM 6 · POST /api/obfuscate";
     } else {
-        modeHint.textContent = "Mode 2 · October VM with entry wrapper · POST /api/obfuscate";
+        modeHint.textContent = "Mode 2 · October VM 6 with entry wrapper · POST /api/obfuscate";
     }
 }
 
