@@ -4,6 +4,7 @@
 #include "Luau/BytecodeBuilder.h"
 #include "Luau/Compiler.h"
 #include "Luau/Parser.h"
+#include <stdexcept>
 
 static Compiler::Result compileProgram(const std::string& source, bool inlineHelpers) {
     Compiler::Result result;
@@ -29,8 +30,10 @@ static Compiler::Result compileProgram(const std::string& source, bool inlineHel
     options.typeInfoLevel = 0;
     options.coverageLevel = 0;
 
+    CompileTimeRequirements required;
     try {
-        Protect::minimizePrivateData(parsed.root, arena, inlineHelpers);
+        required = compileTimeRequirements(source);
+        Protect::minimizePrivateData(parsed.root, arena, inlineHelpers, required);
         Luau::BytecodeBuilder builder;
         Luau::compileOrThrow(builder, parsed, names, options);
         const auto& bytes = builder.getBytecode();
@@ -39,8 +42,10 @@ static Compiler::Result compileProgram(const std::string& source, bool inlineHel
     } catch (const Luau::CompileError& error) {
         // Inlining can exhaust Luau's per-function local/register budget.
         // Retry on a fresh AST without inlining, still minimizing private data.
-        if (inlineHelpers) return compileProgram(source, false);
+        if (inlineHelpers && required.empty()) return compileProgram(source, false);
         diagnostic(error);
+    } catch (const std::invalid_argument& error) {
+        result.error = error.what();
     }
     return result;
 }

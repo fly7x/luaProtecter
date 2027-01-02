@@ -396,14 +396,28 @@ AstExpr* argument(const StaticInputs& inputs, AstExpr* e) {
     return e;
 }
 
+// A local compared to a primitive literal cannot invoke an equality
+// metamethod. Other conditions (including calls) must still run.
+bool redundantChoice(AstExpr* test, AstExpr* a, AstExpr* b) {
+    auto* x = a->as<AstExprConstantNumber>();
+    auto* y = b->as<AstExprConstantNumber>();
+    auto* eq = test->as<AstExprBinary>();
+    return x && y && x->value == y->value && eq && eq->op == AstExprBinary::CompareEq &&
+           eq->left->is<AstExprLocal>() && (eq->right->is<AstExprConstantString>() ||
+                                            eq->right->is<AstExprConstantNumber>());
+}
+
+using Edits = std::vector<std::pair<AstExpr**, AstExpr*>>;
+
 // A runtime choice between literals or an unmodified numeric loop index can
 // provide a finite domain. Keep the condition/index live, evaluating it once.
 AstExpr* resultFor(StaticInputs& inputs, Reads& reads, AstExprFunction* fn,
-                   AstExprCall* call, Allocator& arena) {
+                   AstExprCall* call, Allocator& arena, Edits& edits, bool allowTables) {
     size_t variable = fn->args.size;
     std::vector<AstExpr*> conditions;
     Values domain;
     AstExprLocal* index = nullptr;
+    AstExpr** selector = nullptr;
     Location loc = call->location;
     for (size_t i = 0; i < fn->args.size; ++i) {
         auto* original = call->args.data[i];
@@ -411,13 +425,18 @@ AstExpr* resultFor(StaticInputs& inputs, Reads& reads, AstExprFunction* fn,
         if (e->is<AstExprIfElse>()) {
             require(domain.empty());
             variable = i;
+            auto* ref = original->as<AstExprLocal>();
+            if (ref) {
+                auto slot = inputs.selectors.find(ref->local);
+                if (slot != inputs.selectors.end()) selector = slot->second;
+            }
             while (auto* choice = e->as<AstExprIfElse>()) {
                 require(domain.size() < 15);
                 domain.push_back(scalar(choice->trueExpr));
-                // A named selector has already run its condition (which can
-                // have side effects). Compare its immutable value instead.
+                // A shared selector must retain its original value. Its
+                // conditions have already run at its declaration.
                 auto* test = choice->condition;
-                if (auto* ref = original->as<AstExprLocal>()) {
+                if (ref && !selector) {
                     auto* read = arena.alloc<AstExprLocal>(loc, ref->local, ref->upvalue);
                     test = arena.alloc<AstExprBinary>(loc, AstExprBinary::CompareEq, read, choice->trueExpr);
                 }
@@ -442,7 +461,10 @@ AstExpr* resultFor(StaticInputs& inputs, Reads& reads, AstExprFunction* fn,
             f.bindings.emplace(fn->args.data[i], i == variable ? domain[k] : scalar(arg));
         }
         auto out = fold.block(f,fn->body->body);
-        require(out && out->size() == 1 && !std::holds_alternative<Record*>(out->front()));
+        require(out && out->size() == 1);
+        // Only emit fresh tables at the original call site. Hoisting them
+        // into a selector could share mutable state between invocations.
+        if (std::holds_alternative<Record*>(out->front())) require(allowTables && domain.empty());
         results.push_back(fold.emit(arena,out->front(),loc));
     }
     if (index) {
@@ -453,8 +475,16 @@ AstExpr* resultFor(StaticInputs& inputs, Reads& reads, AstExprFunction* fn,
         return arena.alloc<AstExprIndexExpr>(loc,t,index);
     }
     auto* result = results.back();
-    for (size_t i = conditions.size(); i > 0; --i)
-        result = arena.alloc<AstExprIfElse>(loc, conditions[i-1], true, results[i-1], true, result);
+    for (size_t i = conditions.size(); i > 0; --i) {
+        if (!redundantChoice(conditions[i-1], results[i-1], result))
+            result = arena.alloc<AstExprIfElse>(loc, conditions[i-1], true, results[i-1], true, result);
+    }
+    if (selector) {
+        // Preserve the position and number of condition evaluations, even
+        // when the consumer runs later inside a callback or a loop.
+        edits.emplace_back(selector, result);
+        return call->args.data[variable];
+    }
     return result;
 }
 
@@ -526,7 +556,7 @@ void specializePrefix(StaticInputs& inputs, AstExprFunction* fn, const std::vect
 } // namespace
 
 bool specializeValues(StaticInputs& inputs, Luau::AstExprFunction* fn,
-                      const std::vector<StaticCall>& calls, Luau::Allocator& arena) {
+                      const std::vector<StaticCall>& calls, Luau::Allocator& arena, bool required) {
     auto body = fn->body->body;
     if (!inputs.work || !inputs.output || calls.empty() || calls.size() > 16 ||
         fn->vararg || fn->self || fn->attributes.size || fn->args.size > 12 ||
@@ -536,18 +566,22 @@ bool specializeValues(StaticInputs& inputs, Luau::AstExprFunction* fn,
 
     size_t split = 0;
     while (split < body.size && !body.data[split]->is<AstStatExpr>()) ++split;
-    if (split == body.size) {
+    // A required function can include statements that only mutate its own
+    // private data. Fold models those explicitly and rejects outside effects.
+    if (required || split == body.size) {
         try {
             Reads reads(inputs);
             fn->body->visit(&reads);
-            std::vector<AstExpr*> values;
+            Edits edits;
             for (auto site : calls) {
                 require(site.slot);
-                values.push_back(resultFor(inputs,reads,fn,site.call,arena));
+                auto* value = resultFor(inputs, reads, fn, site.call, arena, edits, required);
+                edits.emplace_back(site.slot, value);
             }
-            for (size_t i=0; i<calls.size(); ++i) *calls[i].slot = values[i];
+            for (auto [slot, value] : edits) *slot = value;
             return true;
         } catch (const Unknown&) {
+            if (required) return false; // Never settle for a partial result.
             // A final expression may need a live runtime input while the
             // calculation before it only needs a fixed set of arguments.
             --split;

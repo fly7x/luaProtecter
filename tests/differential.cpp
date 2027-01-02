@@ -222,6 +222,92 @@ return outer(4)
     std::cout << "Static and finite-domain privacy checks passed\n";
 }
 
+void compileTimeChecks(const std::string& root) {
+    const auto input = read(root + "compiletime.luau");
+    compare(input, "compiletime");
+    const std::string marker = "--!compiletime calc\n";
+    const std::string decl = "local function calc(x) return x*57 end\n";
+    const std::string basic = decl + "return calc(2)";
+    auto refuse = [](const std::string& source, Transformer::Options options = {}) {
+        try {
+            Transformer(1).protect(source, options);
+        } catch (const std::exception& e) {
+            if (std::string(e.what()).find("--!compiletime") != std::string::npos) return;
+            throw;
+        }
+        throw std::runtime_error("required calculation was allowed to ship");
+    };
+    for (const auto& header : {"--!compiletime\n", "--!compiletime 2bad\n", "--!compiletime missing\n",
+                               "--!compiletime calc extra\n", "--!compiletime calc\n--!compiletime calc\n"})
+        refuse(header + basic);
+    refuse(decl + marker + "return calc(2)");
+    refuse(marker + decl + basic);
+    refuse(marker + "do " + basic + " end");
+    refuse(marker + "local calc=4\n" + basic);
+    refuse(marker + "local calc = function() return 2 end return calc()");
+    refuse(marker + decl + "local alias=calc return alias(2)");
+    refuse(marker + decl + "calc=print return calc(2)");
+    refuse(marker + decl + "return calc(script:GetAttribute('Live'))");
+    refuse(marker + decl + "local a=calc(42) return a, calc(script.Live)");
+    refuse(marker + "local function calc(n,x) local y=53 for i=1,n do y+=i end return x*y end "
+                    "local z=script.Live return calc(3,z)");
+    refuse(marker + "local function calc() local t={} table.insert(t,t) return t end return calc()");
+    refuse(marker + "local function calc() local t={} return {t,t} end return calc()");
+    refuse(marker + "local t={9} local function calc() return t end return calc()");
+    refuse(marker + "local function calc() local x=0 for i=1,10000000 do x+=i end return x end return calc()");
+    refuse(marker + "local function calc() print('effect') return 7 end return calc()");
+    refuse(marker + "local function calc() local function change() script.Live=45 end change() return 7 end return calc()");
+    refuse(marker + "local t={} local function calc() table.insert(t,7) return 7 end return calc()");
+    refuse(marker + "local function calc() local t={} table.insert(t,7) return t end local q=table return calc(),q");
+    refuse(marker + "local function calc() local t={} for i=1,129 do table.insert(t,i) end return t end return calc()");
+    Transformer::Options hybrid;
+    hybrid.virtualize = false;
+    hybrid.wholeScriptEncrypt = true;
+    refuse(marker + basic, hybrid);
+    hybrid.removeComments = false;
+    refuse(marker + basic, hybrid);
+    const std::string inert = R"(--[==[--!compiletime nope]==]
+local a = "--!compiletime another"
+local b = [=[--!compiletime unknown]=]
+return a, b, `--!compiletime {a}`
+)";
+    compare(inert, "directive inside data");
+    Transformer(1).protect(inert, hybrid);
+    if (Transformer(1).protect("--!strict\r\n--!compiletime\tcalc  \r\n" + basic) !=
+        Transformer(1).protect("return 114"))
+        throw std::runtime_error("closed helper should reduce to its result");
+}
+
+void projectionChecks(const std::string& root) {
+    const auto source = read(root + "projection.luau");
+    compare(source, "projection");
+    const auto tables = read(root + "compiletime.luau");
+    auto replace = [](std::string s, const std::string& from, const std::string& to) {
+        s.replace(s.find(from), from.size(), to);
+        return s;
+    };
+    auto different = replace(source, "6511", "6521");
+    auto equivalent = replace(different, "7521", "7531");
+    equivalent = replace(equivalent, "8421", "8431");
+    equivalent = replace(equivalent, "n * 5 + 37", "(n - 10) * 5 + 37");
+    equivalent = replace(equivalent, "rate % 31", "(rate + 31) % 31");
+    auto otherTable = replace(tables, "i * 233", "i * 208 + i * 25");
+    auto changedTable = replace(tables, "i * 233", "i * 234");
+    for (uint32_t seed : {1u, 0x5acd5a13u, 0xffffffffu}) {
+        for (int mode : {1, 2}) {
+            Transformer::Options opts;
+            opts.vmHeads = mode;
+            Transformer tool(seed);
+            auto out = tool.protect(source, opts);
+            auto chart = tool.protect(tables, opts);
+            if (out != tool.protect(equivalent, opts) || chart != tool.protect(otherTable, opts))
+                throw std::runtime_error("private selector labels or calculation retained");
+            if (out == tool.protect(different, opts) || chart == tool.protect(changedTable, opts))
+                throw std::runtime_error("different public results need different programs");
+        }
+    }
+}
+
 void rejection() {
     constexpr uint32_t seed = 97;
     const auto original = translate("return 314", seed);
@@ -345,6 +431,8 @@ NumberSequence={new=function(t) assert(t[2]~="invalid") return t end}
     });
     test("privacy", [&] { privacy(read(root + "private_records.luau")); });
     test("specialization", [&] { specialization(root); });
+    test("compiletime", [&] { compileTimeChecks(root); });
+    test("projection", [&] { projectionChecks(root); });
     test("live_inputs", [] {
         const auto src = R"(
 local function curve(n)

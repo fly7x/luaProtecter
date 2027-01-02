@@ -5,7 +5,7 @@ This release builds on the [October rollback](https://github.com/fly7x/luaProtec
 ## What leaves the compiler
 
 - [Private data](../src/private_data.cpp) tracks local bindings, aliases, direct calls and simple table factories. With a closed set of known uses, the compiler can replace named fields with numeric slots, fold literal reads including nested settings, and drop unused static data. An unknown use, observable table key, reassignment or escape can prevent the transformation. Do not rely on any individual field being removed.
-- The same pass can remove unused local functions and inline small calculations. Inlining may change stack traces. The compiler retries without inlining on Luau compilation errors.
+- The same pass can remove unused local functions and inline small calculations. Inlining may change stack traces. For unmarked programs the compiler retries without inlining on Luau compilation errors.
 - [Translation](../src/translator.cpp) emits referenced constants and child functions, shares identical numbers and strings within each function, and preserves floating-point bit patterns. The VM path still uses the official lexer, preserves string contents and ignores optimization and native mode directives.
 - [Runtime](../src/virtualizer.cpp) retains the October payload layout in four parts, build-specific opcode map, full handler set, checksums and sampled checks. Format 6 adds explicit upvalue closing, generic loop preparation and the loop result count. Loader and bytecode must match. The loader freezes program tables and reports malformed package errors. Sampled checks can miss corruption. They do not establish publisher identity.
 
@@ -19,7 +19,17 @@ A runtime choice can still select between precomputed results. For example, the 
 
 The pass operates on the parsed syntax tree. It has no Luau execution state, module loader, service access or system calls to evaluate input. It models selected operations on small integers, booleans, strings, private closures and simple tables. It assumes standard Luau behavior for direct calls to `math.min`, `math.max` and two-argument `table.insert` when those bindings appear unmodified. The compiler leaves unsupported work in the VM. Some limits include 16 direct call sites, a 64-element numeric loop index domain, 256 iterations per folded loop and a shared work budget per compilation. Generated data can increase file size and affect startup.
 
-The guard tests compare two different implementations that agree for the inputs the caller supplies. In both modes and at each of three fixed seeds, they must produce identical complete files. This tests whether the specific implementations remain distinguishable. An equivalent client program can still produce all the same results. The test measures neither time to reconstruct behavior nor resistance relative to a commercial product.
+When only one calculation reads a selector, the compiler can replace its private labels with the corresponding results at the declaration. This keeps the original evaluation order even when the caller is a callback. Shared selectors retain their labels. A short arithmetic helper may use a writable local when the expression reads it exactly once and every other argument is a numeric literal.
+
+## Require removal before distribution
+
+Place one `--!compiletime functionName` comment per function before any code. See [the table and callback fixture](compiletime.luau). The name must identify one non-exported top-level `local function`. Only the named declaration is covered. A nested function with the same name is a separate binding.
+
+The VM compiler checks after static evaluation and reachability analysis, before runtime inlining. A marked function must be gone, either because its uses were evaluated or because it was unreachable. A partially evaluated function, alias passed to a live callback, unsupported calculation or exhausted budget can prevent removal. In that case the build fails. Hybrid rejects the directive. With an unfamiliar deployment, first check that `--!compiletime missing` followed by a newline and `return 1` fails. Earlier versions can ignore the comment.
+
+A marked call with fixed inputs can return a fresh array or record built by a private calculation. The compiler rejects cycles, shared references and captured tables as results. The emitted data can be larger than its recipe. A client can recover every emitted result, infer an equivalent formula, inspect runtime behavior or modify the program. The build service receives the submitted source. This check does not authenticate the file or make client-side decisions trustworthy.
+
+The guard tests compare two different implementations that agree for the inputs the caller supplies. In both modes and at each of three fixed seeds, they must produce identical complete files. Changing a selected result must change the file. This tests whether the specific implementations remain distinguishable. An equivalent client program can still produce all the same results. The test measures neither time to reconstruct behavior nor resistance relative to a commercial product.
 
 ## Running the checks
 
@@ -31,9 +41,11 @@ cmake --build build --target luaProtecter comment_tests runtime_tests differenti
 ctest --test-dir build --output-on-failure
 ```
 
-The local Release suite and a separate AddressSanitizer and UndefinedBehaviorSanitizer build with leak detection each passed 26/26 tests. The seven comparisons under `ctest --test-dir build -L v5_compatibility` all failed on the October rollback. They now pass with corrected nil and variable result handling, temporary register reuse, closure lifetimes, loop handling, recursive calls and global bindings. The tests include the 10,000-call fixture and simulated sequence constructors. The earlier v5 verifier test in [v5/verification.cpp](v5/verification.cpp) still requires its own [v5 checkout](https://github.com/fly7x/luaProtecter/tree/be08bcdfa1c90f71b8bc776277ce084bd864f7bd).
+The local Release suite and a separate AddressSanitizer and UndefinedBehaviorSanitizer build with leak detection each passed 28/28 tests. The seven comparisons under `ctest --test-dir build -L v5_compatibility` all failed on the October rollback. They now pass with corrected nil and variable result handling, temporary register reuse, closure lifetimes, loop handling, recursive calls and global bindings. The tests include the 10,000-call fixture and simulated sequence constructors. The earlier v5 verifier test in [v5/verification.cpp](v5/verification.cpp) still requires its own [v5 checkout](https://github.com/fly7x/luaProtecter/tree/be08bcdfa1c90f71b8bc776277ce084bd864f7bd).
 
 - `vm_specialization` checks complete outputs, the absence of selected formula operands, removal of unreachable helpers and fallback on a very large loop.
+- `vm_compiletime` checks fresh data on repeated calls, nested calculations, condition effects, rejected live or ambiguous functions, table ownership, malformed directives and directives inside strings.
+- `vm_projection` checks single-use and shared choices, an unsupported call after a supported call, a captured operand changed by a metamethod, and fixed-seed output equality with changed-result controls.
 - `vm_closed_values`, `vm_finite_inputs`, `vm_static_fallbacks` and `vm_live_inputs` compare original and generated behavior on stateful closures, fresh and aliased tables, changing attributes, reassigned globals, variable returns and callbacks that mutate a calculation in progress.
 - `vm_privacy` changes private names and unused data and requires identical translated programs and generated files with fixed seeds. It also compares a constant calculation with its literal result. Production requests still choose fresh seeds.
 - The scoring, record and calculation checks compare prints and return values with plain Luau across two modes, three seeds and five source headers. The scoring transcript includes 147 and 132, verification values 24922 and 24367, and all six history entries.
@@ -52,7 +64,8 @@ The following counts come from the translator before packaging, using seed 1 and
 | closed_values | VM 6 at 68215b0 | 5 | 178 | 29 | 10 | 1093 |
 | closed_values | VM 6 with static evaluation | 2 | 152 | 22 | 6 | 863 |
 | finite_inputs | VM 6 at 68215b0 | 5 | 174 | 21 | 2 | 1001 |
-| finite_inputs | VM 6 with static evaluation | 5 | 169 | 25 | 2 | 1017 |
+| finite_inputs | VM 6 at 1305070 | 5 | 169 | 25 | 2 | 1017 |
+| finite_inputs | VM 6 with single-use selectors | 5 | 153 | 23 | 2 | 935 |
 
 ## Compatibility and limits
 

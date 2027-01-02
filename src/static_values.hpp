@@ -20,6 +20,8 @@ struct StaticInputs {
     std::unordered_map<Luau::AstLocal*, size_t> arrayReads;
     std::unordered_map<Luau::AstLocal*, size_t> ranges;
     std::unordered_map<Luau::AstLocal*, Luau::AstExpr*> arguments;
+    // A single consumer can replace the selector's private labels in place.
+    std::unordered_map<Luau::AstLocal*, Luau::AstExpr**> selectors;
     bool standardLibraries = false;
     size_t work = 65536;
     size_t output = 4096;
@@ -31,5 +33,5 @@ struct StaticCall {
 };
 
 bool specializeValues(StaticInputs& inputs, Luau::AstExprFunction* fn,
-                      const std::vector<StaticCall>& calls, Luau::Allocator& arena);
+                      const std::vector<StaticCall>& calls, Luau::Allocator& arena, bool required);
 }

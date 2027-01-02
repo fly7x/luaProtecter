@@ -5,6 +5,7 @@
 #include "Luau/Ast.h"
 
 #include <algorithm>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -420,6 +421,7 @@ struct Substitute {
     AstExprFunction* fn;
     AstExprCall* call;
     unsigned remaining = 32;
+    unsigned localReads = 0;
 
     AstExpr* expression(AstExpr* e) {
         if (!remaining) return nullptr;
@@ -431,8 +433,10 @@ struct Substitute {
             for (size_t i = 0; i < fn->args.size; ++i)
                 if (fn->args.data[i] == var->local) {
                     auto* arg = call->args.data[i];
-                    if (auto* ref = arg->as<AstExprLocal>())
+                    if (auto* ref = arg->as<AstExprLocal>()) {
+                        ++localReads;
                         return arena.alloc<AstExprLocal>(arg->location, ref->local, ref->upvalue);
+                    }
                     auto* n = arg->as<AstExprConstantNumber>();
                     return arena.alloc<AstExprConstantNumber>(arg->location, n->value, n->parseResult);
                 }
@@ -509,12 +513,16 @@ bool denseData(AstExprTable* t) {
     return true;
 }
 
-bool specialize(AstStatBlock* root, Uses& uses, Allocator& arena) {
+bool specialize(AstStatBlock* root, Uses& uses, Allocator& arena, const CompileTimeRequirements& required) {
     StaticInputs inputs;
     inputs.standardLibraries = !uses.environmentAccess && uses.libraryReads == uses.libraryCalls;
     for (auto* decl : uses.arguments) {
         auto* local = decl->vars.data[0];
-        if (!uses.locals[local].written) inputs.arguments.emplace(local,decl->values.data[0]);
+        auto& info = uses.locals[local];
+        if (info.written) continue;
+        inputs.arguments.emplace(local,decl->values.data[0]);
+        if (info.references == 1 && decl->values.data[0]->is<AstExprIfElse>())
+            inputs.selectors.emplace(local, &decl->values.data[0]);
     }
     for (auto* loop : uses.loops) {
         auto* first = loop->from->as<AstExprConstantNumber>();
@@ -547,7 +555,8 @@ bool specialize(AstStatBlock* root, Uses& uses, Allocator& arena) {
                     auto it = uses.slots.find(call);
                     calls.push_back({call, it == uses.slots.end() ? nullptr : it->second});
                 }
-                changed |= specializeValues(inputs, decl->func, calls, arena);
+                changed |= specializeValues(inputs, decl->func, calls, arena,
+                                             required.count(decl->name->name.value) != 0);
             }
             inputs.bindings.emplace(decl->name, decl->func);
         }
@@ -651,22 +660,24 @@ void simplifyHelpers(Uses& uses, Allocator& arena) {
         auto* ret = f->body->body.data[0]->as<AstStatReturn>();
         if (!ret || ret->list.size != 1) continue;
 
-        bool safe = true;
-        for (auto* call : binding.calls) {
-            if (!uses.slots.count(call) || call->args.size != f->args.size) { safe = false; break; }
-            for (auto* arg : call->args) {
-                auto* ref = arg->as<AstExprLocal>();
-                if (!arg->is<AstExprConstantNumber>() && (!ref || uses.locals[ref->local].written))
-                    safe = false;
-            }
-        }
-        if (!safe) continue;
         budget -= binding.calls.size();
         std::vector<AstExpr*> values;
         for (auto* call : binding.calls) {
+            if (!uses.slots.count(call) || call->args.size != f->args.size) break;
+            bool safe = true, writable = false;
+            unsigned locals = 0;
+            for (auto* arg : call->args) {
+                if (auto* ref = arg->as<AstExprLocal>()) {
+                    ++locals;
+                    writable |= uses.locals[ref->local].written;
+                } else if (!arg->is<AstExprConstantNumber>()) safe = false;
+            }
+            if (!safe || (writable && locals != 1)) break;
             Substitute replace{arena, f, call};
             auto* value = replace.expression(ret->list.data[0]);
-            if (!value) break;
+            // A metamethod can mutate a captured operand. Only inline a
+            // writable local when there is exactly one nonliteral read.
+            if (!value || (writable && replace.localReads != 1)) break;
             values.push_back(value);
         }
         if (values.size() != binding.calls.size()) continue;
@@ -693,21 +704,57 @@ void simplifyHelpers(Uses& uses, Allocator& arena) {
         block->body = {out.data, kept};
     }
 }
+
+// Bind the opt-in requirement before rewriting anything. A typo, a second
+// declaration or an exported function must never silently disable the check.
+void checkDeclarations(AstStatBlock* root, const CompileTimeRequirements& required) {
+    std::unordered_set<std::string> matched;
+    for (auto* stmt : root->body) {
+        if (auto* fn = stmt->as<AstStatLocalFunction>()) {
+            auto it = required.find(fn->name->name.value);
+            if (it != required.end() && (fn->name->isExported || !matched.insert(it->first).second))
+                throw std::invalid_argument("Line " + std::to_string(it->second) +
+                    " --!compiletime requires a unique private top-level local function");
+        } else if (auto* local = stmt->as<AstStatLocal>()) {
+            for (auto* var : local->vars)
+                if (required.count(var->name.value))
+                    throw std::invalid_argument("--!compiletime target conflicts with a top-level local");
+        }
+    }
+    for (const auto& [name, line] : required)
+        if (!matched.count(name))
+            throw std::invalid_argument("Line " + std::to_string(line) +
+                " --!compiletime target must be a top-level local function");
+}
 } // namespace
 
-void minimizePrivateData(Luau::AstStatBlock* root, Luau::Allocator& arena, bool inlineHelpers) {
+void minimizePrivateData(Luau::AstStatBlock* root, Luau::Allocator& arena, bool inlineHelpers,
+                         const CompileTimeRequirements& required) {
+    if (!required.empty()) checkDeclarations(root, required);
     {
         Uses uses;
         root->visit(&uses);
         lowerRecords(uses, arena);
     }
-    if (!inlineHelpers) return;
+    if (!inlineHelpers && required.empty()) return;
     // Table compaction moves argument sites. Collect fresh ownership and
     // reference counts before replacing calls or removing functions.
     Uses helpers;
     root->visit(&helpers);
-    if (specialize(root, helpers, arena)) {
+    if (specialize(root, helpers, arena, required) || !required.empty()) {
         pruneHelpers(root, helpers);
+        // Check before inlining. Moving a runtime calculation to its caller
+        // or folding only a prefix does not satisfy the declaration.
+        if (!required.empty()) {
+            for (auto* stmt : root->body) {
+                auto* fn = stmt->as<AstStatLocalFunction>();
+                if (!fn) continue;
+                auto it = required.find(fn->name->name.value);
+                if (it != required.end())
+                    throw std::invalid_argument("Line " + std::to_string(it->second) +
+                        " --!compiletime function still needed at runtime. Separate live inputs from fixed calculations.");
+            }
+        }
         helpers = {};
         root->visit(&helpers);
         removeInputs(root, helpers, arena);

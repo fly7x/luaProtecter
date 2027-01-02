@@ -204,8 +204,11 @@ std::string Transformer::protect(const std::string& source, const Options& optio
     if (options.removeComments)
         processed = removeComments(processed, options.virtualize);
 
-    if (options.wholeScriptEncrypt && !options.virtualize)
+    if (options.wholeScriptEncrypt && !options.virtualize) {
+        if (!compileTimeRequirements(processed).empty())
+            throw std::invalid_argument("--!compiletime requires VM Mode 1 or 2");
         return emitHybrid(processed, seed);
+    }
 
     Compiler compiler;
     auto compiled = compiler.compile(processed);
