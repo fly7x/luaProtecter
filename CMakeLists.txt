@@ -74,7 +74,7 @@ if(BUILD_TESTING)
 
     foreach(case private_records public_records calculations privacy rejection
                  closed_values finite_inputs static_fallbacks specialization live_inputs
-                 compiletime projection)
+                 compiletime projection portable_ops ui_errors)
         add_test(NAME vm_${case} COMMAND differential_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests ${case})
         set_tests_properties(vm_${case} PROPERTIES TIMEOUT 120)
     endforeach()

@@ -301,7 +301,7 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
          "do\n"
          "local scnt=16 if scnt>#code then scnt=#code end\n"
          "if scnt>0 then\n"
-         "local step=#code//scnt if step<1 then step=1 end\n"
+         "local step=math.floor(#code/scnt) if step<1 then step=1 end\n"
          "local pos=1+(bseed%step)\n"
          "for si=1,scnt do\n"
          "if pos>#code then pos=((pos-1)%#code)+1 end\n"
@@ -321,6 +321,39 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
          "return table.freeze(P),mainId,table.freeze(inv)\n"
          "end\n";
 
+    // Match Luau's numeric coercion and __idiv lookup without emitting the
+    // floor-division token. For guest tables the real metatable may later
+    // be hidden by __metatable. Weak entries don't keep either object alive.
+    o << R"luau(local assignedMeta=setmetatable({},{__mode="kv"})
+local function setGuestMeta(...)
+    local t=setmetatable(...)
+    assignedMeta[t]=select(2,...)
+    return t
+end
+local function idivMethod(value)
+    local mt=assignedMeta[value] or getmetatable(value)
+    if type(mt)=="table" then return rawget(mt,"__idiv") end
+    return nil
+end
+local function floorDivide(a,b)
+    if type(a)=="number" and type(b)=="number" then return math.floor(a/b) end
+    local x,y=tonumber(a),tonumber(b)
+    if x and y then return math.floor(x/y) end
+    if (x or type(a)=="vector") and (y or type(b)=="vector") then
+        -- Match the native scalar-to-vector conversion before division.
+        local make=if vector then vector.create else Vector3.new
+        local l=if x then make(x,x,x) else a
+        local r=if y then make(y,y,y) else b
+        return make(math.floor(l.x/r.x),math.floor(l.y/r.y),math.floor(l.z/r.z))
+    end
+    local op=idivMethod(a)
+    if op==nil then op=idivMethod(b) end
+    if op~=nil then return op(a,b) end
+    local first,second=typeof(a),typeof(b)
+    error("attempt to perform arithmetic (idiv) on "..first..(if first==second then "" else " and "..second))
+end
+)luau";
+
     // The original Roblox globals are an explicit capability list. Keep
     // global assignments local and never enumerate a host environment.
     // The ten legacy service aliases are requested only on first use.
@@ -331,7 +364,7 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
          "G.pairs=pairs G.ipairs=ipairs G.next=next G.select=select\n"
          "G.unpack=unpack or table.unpack\n"
          "G.rawget=rawget G.rawset=rawset G.rawequal=rawequal G.rawlen=rawlen\n"
-         "G.setmetatable=setmetatable G.getmetatable=getmetatable\n"
+         "G.setmetatable=setGuestMeta G.getmetatable=getmetatable\n"
          "G.bit32=bit32 G.math=math G.string=string G.table=table G.task=task G.utf8=utf8\n"
          "G.coroutine=coroutine G.os=os G.tick=tick G.time=time G.DateTime=DateTime\n"
          "G.game=game G.workspace=workspace G.Workspace=workspace G.script=script\n"
@@ -482,7 +515,7 @@ end
          "Z[35]=function(A,B) uvset(B+1,reg[A+1]) end\n"
          "Z[39]=function(A,B,C,Dd,Ra,Rb,Rc) if reg[Rb] then setR(Ra,reg[Rc]) else setR(Ra,reg[Rb]) end end\n"
          "Z[40]=function(A,B,C,Dd,Ra,Rb,Rc) if reg[Rb] then setR(Ra,reg[Rb]) else setR(Ra,reg[Rc]) end end\n"
-         "Z[43]=function(A,B,C,Dd,Ra,Rb,Rc) setR(Ra,reg[Rb]//reg[Rc]) end\n"
+         "Z[43]=function(A,B,C,Dd,Ra,Rb,Rc) setR(Ra,floorDivide(reg[Rb],reg[Rc])) end\n"
          "Z[33]=function(A,B,C,Dd,Ra,Rb) pc+=1 if pc>#code then invalidPackage() end local key=" << nKn << "(proto,code[pc]) local obj=reg[Rb] setR(Ra+1,obj) setR(Ra,obj[key]) end\n"
          // SETLIST: A = table reg, B = source start reg, C = count+1 (0 = top), AUX = start index, values at Rb..
          "Z[36]=function(A,B,C,Dd,Ra,Rb)\n"

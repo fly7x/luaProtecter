@@ -57,7 +57,8 @@ struct Result {
     std::vector<std::string> returns;
 };
 
-Result execute(const std::string& src, const std::string& label, const std::string& setup = {}) {
+Result execute(const std::string& src, const std::string& label, const std::string& setup = {},
+               const std::string& after = {}) {
     Result observed;
     std::unique_ptr<lua_State, decltype(&lua_close)> state(luaL_newstate(), lua_close);
     auto* L = state.get();
@@ -77,6 +78,7 @@ Result execute(const std::string& src, const std::string& label, const std::stri
     };
     if (!setup.empty()) run(setup, 0);
     run(src, LUA_MULTRET);
+    if (!after.empty()) run(after, 0);
     for (int i = 1; i <= lua_gettop(L); ++i)
         observed.returns.push_back(scalar(L, i));
     if (!setup.empty()) {
@@ -93,8 +95,12 @@ const std::string scores =
     "Round 4 | Score 114 | Combo 1\nRound 5 | Score 123 | Combo 0\nRound 6 | Score 147 | Combo 1\n"
     "ALL TESTS PASSED\n";
 
-int compare(const std::string& src, const std::string& name, const std::string& setup = {}) {
-    auto reference = execute(src, name + " plain", setup);
+int compare(const std::string& src, const std::string& name, const std::string& setup = {},
+            const std::string& after = {}) {
+    auto reference = execute(src, name + " plain", setup, after);
+    if (name == "studio_hub" && reference.output !=
+        "ready\nopening\tSettings\nopened\tSettings\nopening\tMissing\nattempt to index nil with 'Visible'\n")
+        throw std::runtime_error("unexpected reference navigation trace");
     if (name == "scoring" && (reference.output != scores || !reference.returns.empty()))
         throw std::runtime_error("scoring transcript mismatch");
     if (reference.output.empty() && reference.returns.empty()) throw std::runtime_error("empty reference");
@@ -119,7 +125,7 @@ int compare(const std::string& src, const std::string& name, const std::string& 
                     throw std::runtime_error(label + " different production path");
                 if (mode == 2 && Transformer(seed).protect(input) != code)
                     throw std::runtime_error(label + " wrong default mode");
-                auto got = execute(code, label, setup);
+                auto got = execute(code, label, setup, after);
                 if (got.output != reference.output || got.returns != reference.returns)
                     throw std::runtime_error(label + " different output or return values");
                 ++total;
@@ -433,6 +439,41 @@ NumberSequence={new=function(t) assert(t[2]~="invalid") return t end}
     test("specialization", [&] { specialization(root); });
     test("compiletime", [&] { compileTimeChecks(root); });
     test("projection", [&] { projectionChecks(root); });
+    test("portable_ops", [&] {
+        const auto src = read(root + "portable_ops.luau");
+        compare(src, "portable_ops");
+        for (int mode : {1, 2}) {
+            Transformer::Options opts;
+            opts.vmHeads = mode;
+            const auto generated = Transformer(1).protect(src, opts);
+            for (auto token : {"//", "!=", "&&", "||", "<<", ">>", "++", "continue"})
+                if (generated.find(token) != std::string::npos)
+                    throw std::runtime_error(std::string("nonportable output token: ") + token);
+        }
+    });
+    test("ui_errors", [&] {
+        compare(read(root + "studio_hub.luau"), "studio_hub", read(root + "hub_host.luau"), "testNavigation()");
+        compare(read(root + "ui_errors.luau"), "synthetic UI errors");
+        auto mustFail = [](const std::string& src, const std::string& expected) {
+            try {
+                execute(src, "uncaught");
+            } catch (const std::runtime_error& e) {
+                if (std::string(e.what()).find(expected) != std::string::npos) return;
+                throw;
+            }
+            throw std::runtime_error("uncaught error was swallowed");
+        };
+        for (const auto& expr : {std::string("v.Visible"), std::string("v()")}) {
+            std::string src = "local v=nil return " + expr;
+            auto reason = expr == "v()" ? "attempt to call a nil value" : "attempt to index nil";
+            mustFail(src, reason);
+            for (int mode : {1, 2}) {
+                Transformer::Options opts;
+                opts.vmHeads = mode;
+                mustFail(Transformer(1).protect(src, opts), reason);
+            }
+        }
+    });
     test("live_inputs", [] {
         const auto src = R"(
 local function curve(n)

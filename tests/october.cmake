@@ -1,8 +1,8 @@
 # October-derived VM, format 6. The old format 3 fingerprints are preserved
 # at 1baef3e. Private settings and a helper no longer appear in this fixture.
 # Pin both complete files at seed 1. Check actual semantics separately.
-set(expected_1 1fbc2f165d44a684a8594712a4f1df3008c7c64944fc9a1772d0e9116ac2368f)
-set(expected_2 d6e0b43763eb04ee174e9aca439394796ebc4484ec77d985b0a58d1733db137f)
+set(expected_1 214e19a635212417596eb551f66cf571725bbabe4bf46a5ab9a0880ddaf8e164)
+set(expected_2 486bb3acd24a46dcaac3d0461f6f057889f043a2244329d4641f6a3ba0d0b2ea)
 foreach(mode 1 2)
     execute_process(
         COMMAND "${RUNNER}" "${CMAKE_CURRENT_LIST_DIR}" "october${mode}"

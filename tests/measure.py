@@ -10,6 +10,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--runner", required=True, type=Path)
 parser.add_argument("--build", required=True, action="append", metavar="LABEL=CLI")
 parser.add_argument("--rounds", default=16, type=int)
+parser.add_argument("--fixture", choices=["scoring", "active", "loop200k"], action="append")
 parser.add_argument("--csv", required=True, type=Path)
 args = parser.parse_args()
 builds = {"plain": None}
@@ -30,7 +31,7 @@ with tempfile.TemporaryDirectory() as folder, args.csv.open("w", newline="") as 
     writer.writerow(["fixture", "build", "round", *columns])
     src = Path(folder) / "plain.luau"
     dest = Path(folder) / "generated.luau"
-    for fixture in ["scoring", "active"]:
+    for fixture in args.fixture or ["scoring", "active"]:
         text = (root / (fixture + ".luau")).read_text()
         src.write_text('print("PROFILE_ENTRY")\n' + text)
         transcript = None
@@ -58,9 +59,10 @@ with tempfile.TemporaryDirectory() as folder, args.csv.open("w", newline="") as 
                 else:
                     if transcript is None:
                         transcript = out
-                    if out != transcript or out[-1] != "ALL TESTS PASSED":
+                    expected = "loop\t19997700057\t50000" if fixture == "loop200k" else "ALL TESTS PASSED"
+                    if out != transcript or out[-1] != expected:
                         raise RuntimeError((label, out))
-                if len(values) != len(columns)-(fixture == "scoring"):
+                if len(values) != len(columns)-(fixture != "active"):
                     raise RuntimeError(metrics)
                 rows.setdefault((fixture, label), []).append(values)
                 writer.writerow([fixture, label, iteration, *values] + [""]*(len(columns)-len(values)))
