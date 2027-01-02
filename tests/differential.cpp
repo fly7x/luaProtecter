@@ -8,6 +8,7 @@
 #include "lua.h"
 #include "lualib.h"
 
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -167,6 +168,60 @@ void privacy(const std::string& source) {
     std::cout << "Private fields, unused data and arithmetic helper elimination passed\n";
 }
 
+// These comparisons concern the compiler's output before packaging. A
+// smaller file by itself is not evidence that a calculation was removed.
+void specialization(const std::string& root) {
+    const auto closed = read(root + "closed_values.luau");
+    const auto finite = read(root + "finite_inputs.luau");
+    auto variant = closed;
+    const auto predicate = variant.find("if n < 3 then");
+    if (predicate == std::string::npos) throw std::runtime_error("missing threshold fixture");
+    variant.replace(predicate, std::string("if n < 3 then").size(), "if n == 1 or n == 2 then");
+    auto alternate = finite;
+    const auto rate = alternate.find("i * 7393");
+    if (rate == std::string::npos) throw std::runtime_error("missing rate fixture");
+    alternate.replace(rate, 8, "i * 7000 + i * 393");
+    auto removed = [](const Translator::Result& result, std::initializer_list<double> values) {
+        for (const auto& proto : result.protos)
+            for (const auto& k : proto.constants)
+                if (k.type == FlyConstant::NUMBER && std::find(values.begin(), values.end(), k.n) != values.end())
+                    throw std::runtime_error("calculation operand retained");
+    };
+    for (uint32_t seed : {1u, 0x5acd5a13u, 0xffffffffu}) {
+        auto data = translate(closed, seed);
+        if (data.protos.size() != 2) throw std::runtime_error("private factory still present");
+        removed(data, {7517, 3727, 4723, 22591});
+        removed(translate(finite, seed), {41321, 7393, 47111, 24191, 1237});
+        for (int mode : {1, 2}) {
+            Transformer::Options options;
+            options.vmHeads = mode;
+            Transformer tool(seed);
+            if (tool.protect(closed, options) != tool.protect(variant, options) ||
+                tool.protect(finite, options) != tool.protect(alternate, options))
+                throw std::runtime_error("equivalent recipes retained distinct implementations");
+        }
+    }
+
+    const std::string chain = R"(
+local function inner(n)
+    local x = 839451
+    for i=1,n do x += i * 77531 end
+    return x
+end
+local function middle(n) return inner(n) + 1 end
+local function outer(n) return middle(n) - 1 end
+return outer(4)
+)";
+    if (translate(chain, 1).encoded.data() != translate("return 1614761", 1).encoded.data())
+        throw std::runtime_error("unreachable helper chain retained");
+
+    // Compile only. A giant loop must stop folding and stay in the program.
+    auto unbounded = translate(
+        "local function long(n) local t=0 for i=1,n do t+=i end return t end return long(100000000)", 1);
+    if (unbounded.protos.size() < 2) throw std::runtime_error("loop bound was ignored");
+    std::cout << "Static and finite-domain privacy checks passed\n";
+}
+
 void rejection() {
     constexpr uint32_t seed = 97;
     const auto original = translate("return 314", seed);
@@ -266,7 +321,8 @@ int main(int argc, char** argv) {
             std::cerr << e.what() << '\n';
         }
     };
-    for (std::string name : {"scoring", "edge_cases", "semantics", "private_records", "public_records", "calculations"})
+    for (std::string name : {"scoring", "edge_cases", "semantics", "private_records", "public_records", "calculations",
+                            "closed_values", "finite_inputs", "static_fallbacks"})
         test(name, [&] { compare(read(root + name + ".luau"), name); });
     test("constructors", [] {
         // Simulate the engine's type tags. The constructor must see the
@@ -288,6 +344,28 @@ NumberSequence={new=function(t) assert(t[2]~="invalid") return t end}
 )");
     });
     test("privacy", [&] { privacy(read(root + "private_records.luau")); });
+    test("specialization", [&] { specialization(root); });
+    test("live_inputs", [] {
+        const auto src = R"(
+local function curve(n)
+    local price = 6847
+    for i=1,n do price = (price * 7 + i) % 18671 end
+    return price
+end
+local selected = if script:GetAttribute("Level") == 1 then 5 else 7
+local value = curve(selected)
+return value, script:GetAttribute("Reads")
+)";
+        for (int level : {1, 2})
+            compare(src, "changing attribute", "script={reads=0} function script:GetAttribute(k) "
+                    "if k=='Reads' then return self.reads end assert(k=='Level') self.reads+=1 return " + std::to_string(level) + " end");
+        compare(R"(
+local original = math
+math = {min=function(x,y) return original.max(x,y) end}
+local function custom(x) return math.min(x,4) end
+return custom(7)
+)", "rebound global");
+    });
     test("rejection", rejection);
     test("environment", environment);
     return ran == 0 || failures ? 1 : 0;

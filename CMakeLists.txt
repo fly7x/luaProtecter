@@ -12,6 +12,7 @@ add_subdirectory(third_party/luau)
 add_library(protector_core STATIC
     src/compiler.cpp
     src/private_data.cpp
+    src/static_values.cpp
     src/transformer.cpp
     src/comments.cpp
     src/obfuscator.cpp
@@ -71,7 +72,8 @@ if(BUILD_TESTING)
     add_test(NAME vm_october_output COMMAND ${CMAKE_COMMAND}
         -DRUNNER=$<TARGET_FILE:differential_tests> -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/october.cmake)
 
-    foreach(case private_records public_records calculations privacy rejection)
+    foreach(case private_records public_records calculations privacy rejection
+                 closed_values finite_inputs static_fallbacks specialization live_inputs)
         add_test(NAME vm_${case} COMMAND differential_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests ${case})
         set_tests_properties(vm_${case} PROPERTIES TIMEOUT 120)
     endforeach()

@@ -1,8 +1,10 @@
 #include "private_data.hpp"
+#include "static_values.hpp"
 
 #include "Luau/Allocator.h"
 #include "Luau/Ast.h"
 
+#include <algorithm>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -87,12 +89,17 @@ struct Uses final : AstVisitor {
     // call or other use of the child table stops constant propagation.
     std::unordered_map<AstExpr*, AstExpr*> outerIndex;
     std::vector<AstStatBlock*> blocks;
+    std::vector<AstStatFor*> loops;
+    std::vector<AstStatLocal*> arguments;
+    std::unordered_map<AstLocal*, std::vector<AstExprUnary*>> lengths;
+    size_t libraryReads = 0, libraryCalls = 0;
+    bool environmentAccess = false;
 
     // Remember the owning pointer for expression replacements. A child of an
     // unfamiliar parent has no slot and cannot be rewritten.
     std::unordered_map<AstExpr*, AstExpr**> slots;
     void slot(AstExpr*& e) {
-        if (e && (e->is<AstExprIndexExpr>() || e->is<AstExprIndexName>() || e->is<AstExprCall>()))
+        if (e && (e->is<AstExprIndexExpr>() || e->is<AstExprIndexName>() || e->is<AstExprCall>() || e->is<AstExprUnary>()))
             slots[e] = &e;
     }
     void slotsOf(AstArray<AstExpr*> list) {
@@ -103,12 +110,21 @@ struct Uses final : AstVisitor {
     bool visit(AstStatIf* n) override { slot(n->condition); return true; }
     bool visit(AstStatWhile* n) override { slot(n->condition); return true; }
     bool visit(AstStatRepeat* n) override { slot(n->condition); return true; }
-    bool visit(AstStatFor* n) override { slot(n->from); slot(n->to); slot(n->step); return true; }
+    bool visit(AstStatFor* n) override {
+        loops.push_back(n);
+        slot(n->from); slot(n->to); slot(n->step);
+        return true;
+    }
     bool visit(AstStatForIn* n) override { slotsOf(n->values); return true; }
     bool visit(AstExprGroup* n) override { slot(n->expr); return true; }
     bool visit(AstExprTypeAssertion* n) override { slot(n->expr); return true; }
     bool visit(AstExprInstantiate* n) override { slot(n->expr); return true; }
-    bool visit(AstExprUnary* n) override { slot(n->expr); return true; }
+    bool visit(AstExprUnary* n) override {
+        if (n->op == AstExprUnary::Op::Len)
+            if (auto* l = n->expr->as<AstExprLocal>()) lengths[l->local].push_back(n);
+        slot(n->expr);
+        return true;
+    }
     bool visit(AstExprBinary* n) override { slot(n->left); slot(n->right); return true; }
     bool visit(AstExprInterpString* n) override { slotsOf(n->expressions); return true; }
     bool visit(AstExprIfElse* n) override {
@@ -129,6 +145,7 @@ struct Uses final : AstVisitor {
             return true;
         auto* name = n->vars.data[0];
         auto* init = n->values.data[0];
+        if (literal(init) || init->is<AstExprIfElse>()) arguments.push_back(n);
         if (auto* table = init->as<AstExprTable>()) {
             sources.emplace_back(name, table);
             locals[name].knownSource = true;
@@ -187,8 +204,20 @@ struct Uses final : AstVisitor {
         ++locals[n->local].references;
         return true;
     }
+    bool visit(AstExprGlobal* n) override {
+        std::string_view key = n->name.value;
+        if (key == "math" || key == "table") ++libraryReads;
+        if (key == "_G" || key == "_ENV" || key == "getfenv" || key == "setfenv" || key == "debug")
+            environmentAccess = true;
+        return true;
+    }
     bool visit(AstExprCall* n) override {
         slot(n->func); slotsOf(n->args);
+        if (auto* access = n->func->as<AstExprIndexName>())
+            if (auto* global = access->expr->as<AstExprGlobal>()) {
+                std::string_view key = global->name.value;
+                if (key == "math" || key == "table") ++libraryCalls;
+            }
         if (!n->self)
             if (auto* fn = n->func->as<AstExprLocal>()) locals[fn->local].calls.push_back(n);
         return true;
@@ -469,6 +498,127 @@ AstStatBlock* calculationBlock(Allocator& arena, AstExprFunction* f, AstExprCall
     return arena.alloc<AstStatBlock>(call->location, statements);
 }
 
+// Dense arrays have an unambiguous length and no constructor effects.
+bool denseData(AstExprTable* t) {
+    for (auto& item : t->items) {
+        if (item.key) return false;
+        if (auto* sub = item.value->as<AstExprTable>()) {
+            if (!denseData(sub)) return false;
+        } else if (!literal(item.value) || item.value->is<AstExprConstantNil>()) return false;
+    }
+    return true;
+}
+
+bool specialize(AstStatBlock* root, Uses& uses, Allocator& arena) {
+    StaticInputs inputs;
+    inputs.standardLibraries = !uses.environmentAccess && uses.libraryReads == uses.libraryCalls;
+    for (auto* decl : uses.arguments) {
+        auto* local = decl->vars.data[0];
+        if (!uses.locals[local].written) inputs.arguments.emplace(local,decl->values.data[0]);
+    }
+    for (auto* loop : uses.loops) {
+        auto* first = loop->from->as<AstExprConstantNumber>();
+        auto* last = loop->to->as<AstExprConstantNumber>();
+        if (!loop->step && first && first->value == 1 && last && last->value >= 1 &&
+            last->value <= 64 && size_t(last->value) == last->value && !uses.locals[loop->var].written)
+            inputs.ranges.emplace(loop->var, size_t(last->value));
+    }
+
+    bool changed = false;
+    for (auto* stmt : root->body) {
+        if (!inputs.work || !inputs.output) break;
+        if (auto* decl = stmt->as<AstStatLocal>()) {
+            if (decl->isExported || decl->vars.size != 1 || decl->values.size != 1) continue;
+            auto* name = decl->vars.data[0];
+            const auto& info = uses.locals[name];
+            if (info.written || name->isExported) continue;
+            auto* init = decl->values.data[0];
+            if (auto* t = init->as<AstExprTable>()) {
+                if (!denseData(t)) continue;
+                inputs.arrayReads.emplace(name, info.references - uses.lengths[name].size());
+            } else if (!literal(init)) continue;
+            inputs.bindings.emplace(name, init);
+        } else if (auto* decl = stmt->as<AstStatLocalFunction>()) {
+            const auto& info = uses.locals[decl->name];
+            if (info.written || decl->name->isExported) continue;
+            if (info.calls.size() == info.references && !info.calls.empty() && info.calls.size() <= 16) {
+                std::vector<StaticCall> calls;
+                for (auto* call : info.calls) {
+                    auto it = uses.slots.find(call);
+                    calls.push_back({call, it == uses.slots.end() ? nullptr : it->second});
+                }
+                changed |= specializeValues(inputs, decl->func, calls, arena);
+            }
+            inputs.bindings.emplace(decl->name, decl->func);
+        }
+    }
+    return changed;
+}
+
+// A chain such as outer -> middle -> inner may be referenced only by
+// eliminated calls. Follow references from executable code, including values
+// handed to callbacks, without recursively traversing the function graph.
+struct Reachable final : AstVisitor {
+    std::unordered_map<AstLocal*, AstStatLocalFunction*> unseen;
+    std::vector<AstStatLocalFunction*> queue;
+
+    bool visit(AstStatLocalFunction* decl) override {
+        // Defer the body of every candidate to the work list.
+        return decl->name->isExported || decl->func->attributes.size != 0;
+    }
+    bool visit(AstExprLocal* use) override {
+        auto it = unseen.find(use->local);
+        if (it != unseen.end()) {
+            queue.push_back(it->second);
+            unseen.erase(it);
+        }
+        return true;
+    }
+};
+
+void pruneHelpers(AstStatBlock* root, const Uses& uses) {
+    Reachable live;
+    for (auto* decl : uses.functions)
+        if (!decl->func->attributes.size)
+            live.unseen.emplace(decl->name, decl);
+    root->visit(&live);
+    for (size_t i = 0; i < live.queue.size(); ++i)
+        live.queue[i]->func->body->visit(&live);
+    for (auto* block : uses.blocks) {
+        size_t kept = 0;
+        for (auto* stat : block->body) {
+            auto* decl = stat->as<AstStatLocalFunction>();
+            if (decl && live.unseen.count(decl->name)) continue;
+            block->body.data[kept++] = stat;
+        }
+        block->body.size = kept;
+    }
+}
+
+// A precomputed result can leave an input array used only for #array.
+// Recheck all uses on the new tree before removing its contents.
+void removeInputs(AstStatBlock* root, Uses& uses, Allocator& arena) {
+    size_t kept = 0;
+    for (auto* stmt : root->body) {
+        auto* decl = stmt->as<AstStatLocal>();
+        if (decl && !decl->isExported && decl->vars.size == 1 && decl->values.size == 1) {
+            auto* t = decl->values.data[0]->as<AstExprTable>();
+            auto* name = decl->vars.data[0];
+            auto& lengths = uses.lengths[name];
+            const auto& info = uses.locals[name];
+            if (t && !name->isExported && !info.written && info.references == lengths.size() &&
+                denseData(t) && std::all_of(lengths.begin(), lengths.end(),
+                    [&](auto* n) { return uses.slots.count(n); })) {
+                for (auto* n : lengths)
+                    *uses.slots.at(n) = arena.alloc<AstExprConstantNumber>(n->location, double(t->items.size));
+                continue;
+            }
+        }
+        root->body.data[kept++] = stmt;
+    }
+    root->body.size = kept;
+}
+
 void simplifyHelpers(Uses& uses, Allocator& arena) {
     std::unordered_set<AstStat*> removed;
     std::unordered_map<AstStat*, AstStatBlock*> insertions;
@@ -556,6 +706,12 @@ void minimizePrivateData(Luau::AstStatBlock* root, Luau::Allocator& arena, bool 
     // reference counts before replacing calls or removing functions.
     Uses helpers;
     root->visit(&helpers);
+    if (specialize(root, helpers, arena)) {
+        pruneHelpers(root, helpers);
+        helpers = {};
+        root->visit(&helpers);
+        removeInputs(root, helpers, arena);
+    }
     simplifyHelpers(helpers, arena);
 }
 } // namespace Protect

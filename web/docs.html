@@ -83,6 +83,8 @@
       <p>Your script is compiled and remapped onto a private instruction set, then run by an interpreter generated for that specific build.</p>
       <h3>Mutate</h3>
       <p>The opcode map varies between builds. Both VM modes include the full interpreter. They use October’s compiler settings and ignore <code class="inline">--!optimize</code> and <code class="inline">--!native</code> comments.</p>
+      <h3>Precompute private calculations</h3>
+      <p>For some local functions with fixed inputs or a small set of choices, the compiler can send the results without the formula. Choices and callbacks still run in the LocalScript. This can increase file size. Test every choice in Studio.</p>
       <h3>Encode constants</h3>
       <p>The compiler can remove unused settings and replace private field names with numeric slots. It keeps keys when other code can observe them. Logic and values the client needs can still be recovered.</p>
       <h3>Integrity</h3>

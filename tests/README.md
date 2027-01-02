@@ -11,6 +11,16 @@ This release builds on the [October rollback](https://github.com/fly7x/luaProtec
 
 The reader of a standalone file has the logic needed to run it. Removing source data limits what travels with the script. Readers can still infer formulas, reconstruct behavior and observe values used at runtime. No resistance time was measured. Keep credentials and decisions requiring trust out of LocalScripts.
 
+## Which calculations can stay off the client?
+
+[Static evaluation](../src/static_values.cpp) considers private top-level Luau functions where the compiler can account for all calls. It can replace a pure calculation with its result, or compute a function's initial steps and give the remaining code just the values it uses. A final reachability check removes helpers that were only used for that work.
+
+A runtime choice can still select between precomputed results. For example, the player can choose a price tier in a menu. When the choices are fixed, the client can receive prices without the calculation used to set them. The choice still happens in the LocalScript. The prices are visible to its reader.
+
+The pass operates on the parsed syntax tree. It has no Luau execution state, module loader, service access or system calls to evaluate input. It models selected operations on small integers, booleans, strings, private closures and simple tables. It assumes standard Luau behavior for direct calls to `math.min`, `math.max` and two-argument `table.insert` when those bindings appear unmodified. The compiler leaves unsupported work in the VM. Some limits include 16 direct call sites, a 64-element numeric loop index domain, 256 iterations per folded loop and a shared work budget per compilation. Generated data can increase file size and affect startup.
+
+The guard tests compare two different implementations that agree for the inputs the caller supplies. In both modes and at each of three fixed seeds, they must produce identical complete files. This tests whether the specific implementations remain distinguishable. An equivalent client program can still produce all the same results. The test measures neither time to reconstruct behavior nor resistance relative to a commercial product.
+
 ## Running the checks
 
 Use the pinned Luau submodule. Node enables the release-signature and web request checks.
@@ -21,8 +31,10 @@ cmake --build build --target luaProtecter comment_tests runtime_tests differenti
 ctest --test-dir build --output-on-failure
 ```
 
-The local Release suite and a separate AddressSanitizer and UndefinedBehaviorSanitizer build with leak detection each passed 21/21 tests. The seven comparisons under `ctest --test-dir build -L v5_compatibility` all failed on the October rollback. They now pass with corrected nil and variable result handling, temporary register reuse, closure lifetimes, loop handling, recursive calls and global bindings. The tests include the 10,000-call fixture and simulated sequence constructors. The earlier v5 verifier test in [v5/verification.cpp](v5/verification.cpp) still requires its own [v5 checkout](https://github.com/fly7x/luaProtecter/tree/be08bcdfa1c90f71b8bc776277ce084bd864f7bd).
+The local Release suite and a separate AddressSanitizer and UndefinedBehaviorSanitizer build with leak detection each passed 26/26 tests. The seven comparisons under `ctest --test-dir build -L v5_compatibility` all failed on the October rollback. They now pass with corrected nil and variable result handling, temporary register reuse, closure lifetimes, loop handling, recursive calls and global bindings. The tests include the 10,000-call fixture and simulated sequence constructors. The earlier v5 verifier test in [v5/verification.cpp](v5/verification.cpp) still requires its own [v5 checkout](https://github.com/fly7x/luaProtecter/tree/be08bcdfa1c90f71b8bc776277ce084bd864f7bd).
 
+- `vm_specialization` checks complete outputs, the absence of selected formula operands, removal of unreachable helpers and fallback on a very large loop.
+- `vm_closed_values`, `vm_finite_inputs`, `vm_static_fallbacks` and `vm_live_inputs` compare original and generated behavior on stateful closures, fresh and aliased tables, changing attributes, reassigned globals, variable returns and callbacks that mutate a calculation in progress.
 - `vm_privacy` changes private names and unused data and requires identical translated programs and generated files with fixed seeds. It also compares a constant calculation with its literal result. Production requests still choose fresh seeds.
 - The scoring, record and calculation checks compare prints and return values with plain Luau across two modes, three seeds and five source headers. The scoring transcript includes 147 and 132, verification values 24922 and 24367, and all six history entries.
 - `vm_october_output` pins both complete format 6 scoring files at seed 1. The old fingerprints are recorded at the rollback commit. Behavioral comparisons run separately.
@@ -37,14 +49,18 @@ The following counts come from the translator before packaging, using seed 1 and
 | private_records | VM 6 | 5 | 100 | 13 | 1 | 632 |
 | scoring | October rollback | 5 | 212 | 69 | 21 | 1741 |
 | scoring | VM 6 | 4 | 195 | 37 | 15 | 1329 |
+| closed_values | VM 6 at 68215b0 | 5 | 178 | 29 | 10 | 1093 |
+| closed_values | VM 6 with static evaluation | 2 | 152 | 22 | 6 | 863 |
+| finite_inputs | VM 6 at 68215b0 | 5 | 174 | 21 | 2 | 1001 |
+| finite_inputs | VM 6 with static evaluation | 5 | 169 | 25 | 2 | 1017 |
 
 ## Compatibility and limits
 
 The VM gives each script its own global table with selected Luau and Roblox bindings. Services load on demand. Custom host globals, environment accessors and dynamic loaders are unavailable. Shared objects, Roblox modules and services still carry their real permissions. Run only trusted code. Signed 16-bit jump overflow now fails the build. The per-call instruction limit raises an error. Deep recursion and large result lists can still exhaust memory.
 
-In a separate exploratory run of 25 Luau conformance files under a restricted local harness, eight completed on plain Luau. All eight also completed with Mode 2, including a retry of the sort test with a longer timeout. The other 17 failed even on plain Luau in this harness, which lacks some host functions and test setup. The protected upstream pcall stress test hit the harness memory limit of 768 MiB. These results do not establish general compatibility.
+At the previous VM 6 revision (68215b0), in a separate exploratory run of 25 Luau conformance files under a restricted local harness, eight completed on plain Luau. All eight also completed with Mode 2, including a retry of the sort test with a longer timeout. The other 17 failed even on plain Luau in this harness, which lacks some host functions and test setup. The protected upstream pcall stress test hit the harness memory limit of 768 MiB. These results do not establish general compatibility.
 
-In a local 16-round comparison of the active fixture, four simulated UI updates took a median 0.028 ms in plain Luau, 21.023 ms with the October rollback and 6.266 ms with VM 6. The median VM 6 startup took 1.279 ms and the peak Luau allocation was about 913 KiB. These figures exclude Roblox rendering and scheduling. The simulated workload still has substantial overhead.
+In the earlier 16-round comparison at 68215b0 of the active fixture, four simulated UI updates took a median 0.028 ms in plain Luau, 21.023 ms with the October rollback and 6.266 ms with VM 6. The median VM 6 startup took 1.279 ms and the peak Luau allocation was about 913 KiB. These figures exclude Roblox rendering and scheduling. The simulated workload still has substantial overhead.
 
 ## Comparing performance
 
