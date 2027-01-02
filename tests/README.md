@@ -7,7 +7,7 @@ This release builds on the [October rollback](https://github.com/fly7x/luaProtec
 - [Private data](../src/private_data.cpp) tracks local bindings, aliases, direct calls and simple table factories. With a closed set of known uses, the compiler can replace named fields with numeric slots, fold literal reads including nested settings, and drop unused static data. An unknown use, observable table key, reassignment or escape can prevent the transformation. Do not rely on any individual field being removed.
 - The same pass can remove unused local functions and inline small calculations. Inlining may change stack traces. For unmarked programs the compiler retries without inlining on Luau compilation errors.
 - [Translation](../src/translator.cpp) emits referenced constants and child functions, shares identical numbers and strings within each function, and preserves floating-point bit patterns. The VM path still uses the official lexer, preserves string contents and ignores optimization and native mode directives.
-- [Runtime](../src/virtualizer.cpp) retains the October payload layout in four parts, build-specific opcode map, full handler set, checksums and sampled checks. Format 6 adds explicit upvalue closing, generic loop preparation and the loop result count. Loader and bytecode must match. The loader freezes program tables and reports malformed package errors. Sampled checks can miss corruption. They do not establish publisher identity.
+- [Runtime](../src/virtualizer.cpp) retains the October payload layout in four parts, build-specific opcode map, full handler set, checksums and sampled checks. Format 6 adds explicit upvalue closing, generic loop preparation and the loop result count. Loader and bytecode must match. The loader validates operands while reading the instruction stream, checks child ownership and freezes program tables. It uses the standard Luau buffer library for temporary validation flags. Sampled checks can miss corruption. They do not establish publisher identity.
 
 The reader of a standalone file has the logic needed to run it. Removing source data limits what travels with the script. Readers can still infer formulas, reconstruct behavior and observe values used at runtime. No resistance time was measured. Keep credentials and decisions requiring trust out of LocalScripts.
 
@@ -37,11 +37,11 @@ Use the pinned Luau submodule. Node enables the release-signature and web reques
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-cmake --build build --target luaProtecter comment_tests runtime_tests differential_tests http_tests profile_vm -j2
+cmake --build build --target luaProtecter comment_tests runtime_tests differential_tests vm_validation http_tests profile_vm -j2
 ctest --test-dir build --output-on-failure
 ```
 
-The local Release suite and a separate AddressSanitizer and UndefinedBehaviorSanitizer build with leak detection each passed 28/28 tests. The seven comparisons under `ctest --test-dir build -L v5_compatibility` all failed on the October rollback. They now pass with corrected nil and variable result handling, temporary register reuse, closure lifetimes, loop handling, recursive calls and global bindings. The tests include the 10,000-call fixture and simulated sequence constructors. The earlier v5 verifier test in [v5/verification.cpp](v5/verification.cpp) still requires its own [v5 checkout](https://github.com/fly7x/luaProtecter/tree/be08bcdfa1c90f71b8bc776277ce084bd864f7bd).
+The local Release suite and a separate AddressSanitizer and UndefinedBehaviorSanitizer build with leak detection each passed 31/31 tests. The [VM 6 validation log](../docs/vm6-checks.md) records per-change checks and limitations. The seven comparisons under `ctest --test-dir build -L v5_compatibility` all failed on the October rollback. They now pass with corrected nil and variable result handling, temporary register reuse, closure lifetimes, loop handling, recursive calls and global bindings. The tests include the 10,000-call fixture and simulated sequence constructors. The earlier v5 verifier test in [v5/verification.cpp](v5/verification.cpp) still requires its own [v5 checkout](https://github.com/fly7x/luaProtecter/tree/be08bcdfa1c90f71b8bc776277ce084bd864f7bd).
 
 - `vm_specialization` checks complete outputs, the absence of selected formula operands, removal of unreachable helpers and fallback on a very large loop.
 - `vm_compiletime` checks fresh data on repeated calls, nested calculations, condition effects, rejected live or ambiguous functions, table ownership, malformed directives and directives inside strings.
@@ -50,7 +50,9 @@ The local Release suite and a separate AddressSanitizer and UndefinedBehaviorSan
 - `vm_privacy` changes private names and unused data and requires identical translated programs and generated files with fixed seeds. It also compares a constant calculation with its literal result. Production requests still choose fresh seeds.
 - The scoring, record and calculation checks compare prints and return values with plain Luau across two modes, three seeds and five source headers. The scoring transcript includes 147 and 132, verification values 24922 and 24367, and all six history entries.
 - `vm_october_output` pins both complete format 6 scoring files at seed 1. The old fingerprints are recorded at the rollback commit. Behavioral comparisons run separately.
-- `vm_rejection` rejects 114 damaged samples across both modes, covering a changed data digit, truncations, trailing data, an old format version and a cyclic child reference. This is a sample of invalid inputs. It does not establish complete bytecode validation.
+- `vm_rejection` rejects 132 damaged samples across both modes, including truncations, stale versions, invalid child relationships, malformed arrays and inactive opcode metadata.
+- `vm_validation` tests translation boundaries and 47 malformed programs across three seeds and both modes. Each contains a host call followed by an early return and then a fault. Every fault must be rejected before the host call. Positive controls must execute exactly once. This is a sample of invalid inputs.
+- `vm_portable_ops` compares floor division, vector results and operator metamethods, and checks the output syntax contract. `vm_ui_errors` checks caught and uncaught errors, including a standalone [navigation LocalScript](studio_hub.luau) with a mock host. To try it in Studio, put the LocalScript in StarterPlayerScripts, click Open tab, then set the Tab string attribute to Missing and click again. The second click should raise a nil-index error for Visible.
 - The HTTP smoke test outside CTest passed 18 benchmark cases with 2,500 callbacks in each of the default, explicit Mode 1 and explicit Mode 2 runs using mocked Roblox services. The original Instance argument error and actual Studio behavior remain unverified.
 
 The following counts come from the translator before packaging, using seed 1 and the same input for each comparison.
@@ -95,6 +97,7 @@ build/bin/luaProtecter tests/callbacks.luau build/callbacks-protected.luau 2
 
 Run the original and generated scripts separately in the same Luau runtime or as LocalScripts in separate Roblox Studio Play sessions. In Studio, keep the place, graphics settings, and frame cap fixed.
 
+- `loop200k.luau` runs 200,000 arithmetic and branch iterations. Select it with `--fixture loop200k`. The default fixtures remain scoring and active.
 - `active.luau` measures four consecutive updates to 128 simulated UI rows. It takes the median of nine timed batches after a warmup. The expected checksum is 390429. It excludes rendering and scheduling.
 - `callbacks.luau` measures 1,024 short calls per batch. It discards two warmup batches and reports the median of nine timed batches. The expected checksum is 468377.
 - `runtime.luau` prints seven samples of a branch loop and a loop calling a small local function. The compiler can inline the latter. Both columns are in milliseconds.

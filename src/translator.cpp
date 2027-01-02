@@ -89,7 +89,9 @@ bool Translator::remapFunction(const std::vector<uint32_t>& luauCode,
         size_t patchIndex;
         int oldTarget;
     };
-    std::vector<size_t> oldToNew(luauCode.size() + 1, 0);
+    // Auxiliary words and closure captures are not branch destinations.
+    // Zero is a valid destination, so it cannot double as "unmapped".
+    std::vector<size_t> oldToNew(luauCode.size(), SIZE_MAX);
     std::vector<Jump> jumps;
 
     auto emitABC = [&](Op o, uint8_t a, uint8_t b, uint8_t c) {
@@ -238,9 +240,13 @@ bool Translator::remapFunction(const std::vector<uint32_t>& luauCode,
     size_t pc = 0;
     while (pc < luauCode.size()) {
         nextTemp = firstTemp;
-        oldToNew[pc] = proto.code.size();
         uint32_t insn = luauCode[pc];
         uint8_t op = uint8_t(LUAU_INSN_OP(insn));
+        if (op >= LOP__COUNT) {
+            err = "invalid Luau opcode";
+            return false;
+        }
+        if (op != LOP_CAPTURE) oldToNew[pc] = proto.code.size();
         uint8_t A = uint8_t(LUAU_INSN_A(insn));
         uint8_t B = uint8_t(LUAU_INSN_B(insn));
         uint8_t C = uint8_t(LUAU_INSN_C(insn));
@@ -582,11 +588,9 @@ bool Translator::remapFunction(const std::vector<uint32_t>& luauCode,
         if (!err.empty()) return false;
         pc += size_t(len);
     }
-    oldToNew[luauCode.size()] = proto.code.size();
-
     for (const Jump& j : jumps) {
         int t = j.oldTarget;
-        if (t < 0 || size_t(t) >= oldToNew.size()) {
+        if (t < 0 || size_t(t) >= oldToNew.size() || oldToNew[size_t(t)] >= proto.code.size()) {
             err = "invalid branch target";
             return false;
         }

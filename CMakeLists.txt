@@ -56,6 +56,12 @@ if(BUILD_TESTING)
     target_link_libraries(comment_tests PRIVATE Luau.Ast)
     add_test(NAME luau_comments COMMAND comment_tests)
 
+    add_executable(vm_validation tests/vm_validation.cpp)
+    target_include_directories(vm_validation PRIVATE src)
+    target_link_libraries(vm_validation PRIVATE protector_core)
+    add_test(NAME vm_validation COMMAND vm_validation)
+    set_tests_properties(vm_validation PROPERTIES TIMEOUT 120)
+
     add_executable(runtime_tests tests/runtime.cpp)
     target_include_directories(runtime_tests PRIVATE src)
     target_link_libraries(runtime_tests PRIVATE protector_core)

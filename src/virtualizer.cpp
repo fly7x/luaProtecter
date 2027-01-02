@@ -29,6 +29,105 @@ static void decryptBlock(std::vector<uint8_t>& data, uint32_t seed) {
     }
 }
 
+// Validate every word in the existing decode pass, before any guest code
+// can run. The temporary buffer records instruction interiors (1), branch
+// destinations (2), and which constant slots must contain names. Checking
+// both on arrival and on branch handles forward and backward edges alike.
+// Nothing from this scratch space is retained in the frozen program.
+static_assert(unsigned(Op::COUNT) == 50, "Review the VM6 operand rules for new opcodes");
+static constexpr const char* wordChecks = R"luau(
+local marks=buffer.create(ncode+slots)
+local captures=table.create(math.min(pi-1,ncode))
+local highK,highChild=-1,0
+local pending,base,child,ncap,openBase,last
+local function interior(i)
+    if buffer.readu8(marks,i-1)==2 then invalidPackage() end
+    buffer.writeu8(marks,i-1,1)
+end
+local function target(i)
+    if i<1 or i>ncode or buffer.readu8(marks,i-1)==1 then invalidPackage() end
+    buffer.writeu8(marks,i-1,2)
+end
+local function checkWord(i,w)
+    if pending then
+        interior(i)
+        if pending==31 then
+            if w>=pi-1 or w>=ncode then invalidPackage() end
+            child,ncap=w+1,0
+            highChild=math.max(highChild,child)
+        elseif pending==36 then
+            if w<1 or w>1000000 then invalidPackage() end
+        elseif pending==37 then
+            if w<1 or base+3+w>ms then invalidPackage() end
+        else
+            local k=w-0x80000000
+            if k<0 or k>=slots then invalidPackage() end
+            highK=math.max(highK,k)
+            if pending~=1 then buffer.writeu8(marks,ncode+k,1) end
+        end
+        pending=nil
+        return
+    end
+    local op=inv[bit32.band(w,255)]
+    local a,b,c=bit32.extract(w,8,8),bit32.extract(w,16,8),bit32.extract(w,24,8)
+    if op<0 then invalidPackage() end
+    if op==38 then
+        interior(i)
+        if not child or ncap>=255 or a>2 or b>=(if a==2 then nu else ms) then invalidPackage() end
+        ncap+=1
+        return
+    end
+    if child then
+        if captures[child] and captures[child]~=ncap then invalidPackage() end
+        captures[child]=ncap
+        child=nil
+    end
+    if last==17 or last==18 or last==19 or last==44 then
+        if op~=14 then invalidPackage() end
+        target(i+1)
+    end
+    last=op
+    if op==14 or op==15 or op==16 or op==29 or op==30 or op==37 or op==49 then
+        local delta=b+c*256
+        if delta>=32768 then delta-=65536 end
+        target(i+1+delta)
+    end
+    if op==1 or op==20 or op==21 or op==24 or op==25 or op==31 or op==33 or op==36 or op==37 or op==46 then
+        pending,base=op,a
+    end
+    if op==28 or op==32 then
+        if a+math.max(0,b-1)>ms or (op==32 and iv==0) then invalidPackage() end
+    elseif op~=14 and op~=45 and a>=ms then invalidPackage() end
+    if (op>=4 and op<=9) or op==13 or op==22 or op==23 or op==39 or op==40 or op==43 then
+        if b>=ms or c>=ms or (op==13 and b>c) then invalidPackage() end
+    elseif op==0 or (op>=10 and op<=12) or (op>=17 and op<=19) or op==24 or op==25
+        or op==33 or op==41 or op==42 or op==44 or op==47 then
+        if b>=ms or (op==33 and a+1>=ms) then invalidPackage() end
+    elseif op==34 or op==35 then
+        if b>=nu then invalidPackage() end
+    elseif op==29 or op==30 then
+        if a+2>=ms then invalidPackage() end
+    elseif op==49 then
+        if a+3>=ms then invalidPackage() end
+    elseif op==27 then
+        if a+b>ms or a+c-1>ms then invalidPackage() end
+    elseif op==36 then
+        if b+math.max(0,c-1)>ms then invalidPackage() end
+    end
+    if openBase then interior(i) end
+    if (op==27 or op==28) and b==0 then
+        if not openBase or (if op==27 then a+1 else a)>openBase then invalidPackage() end
+        openBase=nil
+    elseif op==36 and c==0 then
+        if not openBase or b>openBase then invalidPackage() end
+        openBase=nil
+    elseif openBase and op~=0 and op~=20 and op~=24 and op~=33 and op~=34 and op~=46 and op~=48 then
+        invalidPackage()
+    end
+    if (op==27 and c==0) or (op==32 and b==0) then openBase=a end
+end
+)luau";
+
 std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob) const {
     Options o;
     o.safeParse = true;
@@ -263,6 +362,22 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
          "local bseed=u32() local ver=u8() local nproto=u32() local mainId=u32()\n"
          "if bseed~=sd or ver~=" << unsigned(VM_VERSION) << " or nproto<1 or nproto>" << VmLimits::functions
       << " or mainId~=nproto-1 then invalidPackage() end\n"
+         // All active slots must form one permutation. Unused slots are
+         // invalid, including those that this particular script never uses.
+         "local inv,seen={},{} local isk=" << nIsk << " local count=" << unsigned(Op::COUNT) << "\n"
+         "local function readSlots(part,base)\n"
+         "if #part~=64 then invalidPackage() end\n"
+         "for j=1,64 do local i=base+j-1 local v=part[j]\n"
+         "if type(v)~=\"number\" or v%1~=0 or v< -2147483648 or v>2147483647 then invalidPackage() end\n"
+         "local op=bit32.bxor(v,isk+i*17)-1\n"
+         "if i<count then\n"
+         "if op<0 or op>=count or seen[op] then invalidPackage() end\n"
+         "seen[op]=true\n"
+         "elseif op~=-1 then invalidPackage() end\n"
+         "inv[i]=op end end\n"
+         "readSlots(" << nQ0 << ",0) readSlots(" << nQ1 << ",64) readSlots("
+      << nQ2 << ",128) readSlots(" << nQ3 << ",192)\n"
+      << nQ0 << "," << nQ1 << "," << nQ2 << "," << nQ3 << "=nil,nil,nil,nil\n"
          "local wordsLeft,constantsLeft,bytesLeft=" << VmLimits::words << "," << VmLimits::constants
       << "," << VmLimits::stringBytes << "\n"
          "local P,owned,edges={},{},0\n"
@@ -272,7 +387,9 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
          "wordsLeft-=ncode\n"
          "if ncode<1 or ncode>" << VmLimits::functionWords
       << " or wordsLeft<0 or 4*ncode+8>size-p+1 then invalidPackage() end\n"
-         "local code,csum={},0\n"
+         "local slots=math.min(ncode," << VmLimits::functionConstants << ")\n"
+      << wordChecks
+      << "local code,csum={},0\n"
          "for i=1,ncode do\n"
          "local w=u32()\n"
          "local r=bit32.band(bit32.rshift(bseed,3),7)+1\n"
@@ -282,14 +399,16 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
          "k=bit32.bxor(k,bit32.rshift(k,17))\n"
          "k=bit32.bxor(k,bit32.lshift(k,5))\n"
          "code[i]=bit32.bxor(w,k)\n"
+         "checkWord(i,code[i])\n"
          "csum=bit32.bxor(csum,code[i])\n"
          "end\n"
+         "if pending or openBase or (last~=28 and last~=14) then invalidPackage() end\n"
          "local nk=u32()\n"
          "constantsLeft-=nk\n"
-         "if nk>" << VmLimits::functionConstants
-      << " or constantsLeft<0 or nk+4>size-p+1 then invalidPackage() end\n"
+         "if nk>slots or nk<=highK or constantsLeft<0 or nk+4>size-p+1 then invalidPackage() end\n"
          "local K={}\n"
          "for i=1,nk do\n"
+         "if buffer.readu8(marks,ncode+i-1)==1 and t[p]~=3 then invalidPackage() end\n"
          "local ty=u8()\n"
          "if ty==0 then K[i]=nil\n"
          "elseif ty==1 then local b=u8() if b>1 then invalidPackage() end K[i]=(b~=0)\n"
@@ -310,9 +429,9 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
          // pullProto emits a postorder tree. Each non-root ID occurs once
          // as a child. Counting edges rules out orphans without a tree walk.
          "edges+=nc\n"
-         "if nc>=pi or edges>=nproto or 4*nc>size-p+1 then invalidPackage() end\n"
+         "if nc~=highChild or nc>=pi or edges>=nproto or 4*nc>size-p+1 then invalidPackage() end\n"
          "local ch={} for i=1,nc do local child=u32()\n"
-         "if child>=pi-1 or owned[child] then invalidPackage() end\n"
+         "if child>=pi-1 or owned[child] or captures[i]~=P[child+1].nu then invalidPackage() end\n"
          "ch[i]=child owned[child]=true end\n"
          // Cap periodic integrity checks at 16 words per function.
          // Sampling can miss corruption and cannot authenticate a publisher.
@@ -332,22 +451,6 @@ std::string Virtualizer::emitVirtualizedScript(const Bytecode& encryptedBlob,
          "P[pi]=table.freeze({a=np,c=table.freeze(code),k=table.freeze(K),ch=table.freeze(ch),nu=nu,va=iv~=0,ms=ms,cs=csum,bs=bseed,nk=nk,si=table.freeze(sidx),sv=table.freeze(sval)})\n"
          "end\n"
          "if p~=size+1 or edges~=nproto-1 or P[mainId+1].nu~=0 then invalidPackage() end\n"
-         // All active slots must form one permutation. Unused slots are
-         // invalid, including those that this particular script never uses.
-         "local inv,seen={},{} local isk=" << nIsk << " local count=" << unsigned(Op::COUNT) << "\n"
-         "local function readSlots(part,base)\n"
-         "if #part~=64 then invalidPackage() end\n"
-         "for j=1,64 do local i=base+j-1 local v=part[j]\n"
-         "if type(v)~=\"number\" or v%1~=0 or v< -2147483648 or v>2147483647 then invalidPackage() end\n"
-         "local op=bit32.bxor(v,isk+i*17)-1\n"
-         "if i<count then\n"
-         "if op<0 or op>=count or seen[op] then invalidPackage() end\n"
-         "seen[op]=true\n"
-         "elseif op~=-1 then invalidPackage() end\n"
-         "inv[i]=op end end\n"
-         "readSlots(" << nQ0 << ",0) readSlots(" << nQ1 << ",64) readSlots("
-      << nQ2 << ",128) readSlots(" << nQ3 << ",192)\n"
-      << nQ0 << "," << nQ1 << "," << nQ2 << "," << nQ3 << "=nil,nil,nil,nil\n"
          "return table.freeze(P),mainId,table.freeze(inv)\n"
          "end\n";
 
@@ -467,7 +570,7 @@ local proto=P[pid+1]
 if not proto then invalidPackage() end
 local nparam=proto.a
 return function(...)
-local reg={} local top=0
+local reg={} local top
 local varargs=table.pack(...)
 table.move(varargs,1,nparam,1,reg)
 local boxes
@@ -554,8 +657,9 @@ end
          "if type(start)~=\"number\" or start<1 or start>1000000 then invalidPackage() end\n"
          "local t=reg[Ra]\n"
          "local cnt\n"
-         "if C==0 then cnt=math.max(0,top-Rb+1) else cnt=C-1 end\n"
-         "if type(t)==\"table\" and cnt>0 then\n"
+         "if C==0 then if not top or top<Rb-1 then invalidPackage() end cnt=top-Rb+1 top=nil else cnt=C-1 end\n"
+         "if type(t)~=\"table\" then invalidPackage() end\n"
+         "if cnt>0 then\n"
          "for i=1,cnt do rawset(t,start+i-1,reg[Rb+i-1]) end\n"
          "end\n"
          "end\n"
@@ -565,6 +669,7 @@ end
     if B==0 then top=Ra+n-1 end
 end
 Z[28]=function(A,B,C,Dd,Ra)
+    if B==0 and (not top or top<Ra-1) then invalidPackage() end
     local n=if B==0 then top-Ra+1 else B-1
     closeRefs(1)
     return true,Ra,n
@@ -637,10 +742,10 @@ end
          "Z[45]=function() end\n"
          "Z[46]=function(A,B,C,Dd,Ra) pc+=1 if pc>#code then invalidPackage() end setR(Ra,E[" << nKn << "(proto,code[pc])]) end\n"
          "Z[47]=function(A,B,C,Dd,Ra,Rb) local fn=reg[Ra] local ret=fn(reg[Rb]) if C~=0 then setR(Ra,ret) end end\n"
-         "while pc<=#code do\n"
+         "while true do\n"
          "steps+=1 if steps>lim then error(\"VM instruction limit\",0) end\n"
          "tickchk+=1 if tickchk>=16384 then tickchk=0 local si,sv=proto.si,proto.sv if si then for i=1,#si do if code[si[i]]~=sv[i] then invalidPackage() end end end end\n"
-         "local inst=code[pc]\n"
+         "local inst=code[pc] if not inst then invalidPackage() end\n"
          "local op=inv[bit32.band(inst,255)]\n"
          "if op==nil or op<0 then invalidPackage() end\n"
          "local A=bit32.band(bit32.rshift(inst,8),255)\n"
@@ -651,12 +756,12 @@ end
       << R"luau(if op==27 then
     -- Invoke from the interpreter frame so recursion does not add another
     -- handler frame per call. Open lists can extend past the static registers.
+    if B==0 and (not top or top<Ra) then invalidPackage() end
     local n=if B==0 then top-Ra else B-1
-    if n<0 then invalidPackage() end
     local result=table.pack(reg[Ra](table.unpack(reg,Ra+1,Ra+n)))
     local count=if C==0 then result.n else C-1
     table.move(result,1,count,Ra,reg)
-    if C==0 then top=Ra+count-1 end
+    top=if C==0 then Ra+count-1 else nil
 else
     local h=Z[op]
     if not h then invalidPackage() end
