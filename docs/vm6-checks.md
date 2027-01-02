@@ -29,3 +29,10 @@ python3 tests/measure.py --runner build/profile_vm --fixture loop200k --rounds 1
 ```
 
 The profile runner records compilation, loading, time to the entry print and execution after entry separately. The comparisons here use the execution column.
+
+## Loader limits and package consistency
+
+- Before the change the new non-root entry fixture was accepted. The loader now enforces the compiler's size limits before copying declared sections, checks unique ownership of the postorder function tree and verifies that the dispatch metadata describes a complete permutation with inactive slots marked invalid.
+- The two payload checksums are updated during assembly and the existing per-function sum is updated during decoding. This removes three separate scans. The version, serialization, periodic samples, frozen program tables and instruction budget are unchanged. Structural checks can catch corruption. Even a structurally valid program may be untrusted. The optional Ed25519 release check still needs an independently trusted public key.
+- Release passed 30/30. Both modes rejected 132 malformed fixtures in total with `invalid VM package`, including nine new cases per mode. Prints and the UI failure point matched the reference and the previous commit. Truncations exercised short inputs. Maximum aggregate sizes were not stress-tested.
+- Twelve interleaved 200,000-iteration rounds gave median execution times of 2.77 ms plain, 370.72 ms at `0c4f43b` and 391.22 ms after loader validation. Median startup went from 0.302 to 0.359 ms. Every run produced the expected totals. The execution sample starts after loading, so this measurement alone cannot attribute its variation to the loader.

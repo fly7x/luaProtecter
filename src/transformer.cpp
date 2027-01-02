@@ -172,22 +172,23 @@ std::string Transformer::protect(const std::string& source) const {
 
 // Check per-function and aggregate limits before generating a LocalScript.
 static void checkProgramSize(const Translator::Result& program) {
-    if (program.protos.size() > 512)
+    using Protect::VmLimits;
+    if (program.protos.size() > VmLimits::functions)
         throw std::runtime_error("too many functions for the generated VM");
     size_t words = 0, constants = 0, strings = 0;
     for (const auto& proto : program.protos) {
-        if (proto.code.size() > 250000 || proto.constants.size() > 10000)
+        if (proto.code.size() > VmLimits::functionWords || proto.constants.size() > VmLimits::functionConstants)
             throw std::runtime_error("function exceeds VM limits");
         words += proto.code.size();
         constants += proto.constants.size();
         for (const auto& constant : proto.constants) {
-            if (constant.s.size() > 100000)
+            if (constant.s.size() > VmLimits::literalBytes)
                 throw std::runtime_error("string literal exceeds VM length limit");
             strings += constant.s.size();
         }
     }
-    if (words > 500000 || constants > 100000 || strings > 4 * 1024 * 1024 ||
-        program.encoded.size() > 8 * 1024 * 1024)
+    if (words > VmLimits::words || constants > VmLimits::constants || strings > VmLimits::stringBytes ||
+        program.encoded.size() > VmLimits::packageBytes)
         throw std::runtime_error("program exceeds aggregate VM limits");
 }
 

@@ -13,6 +13,18 @@ constexpr uint32_t LPR2_MAGIC = 0x3252504Cu; // 'LPR2' LE
 // The two new VM instructions and loop variable count require a paired loader.
 constexpr uint8_t VM_VERSION = 6;
 
+// The builder and the generated reader must apply the same resource limits.
+struct VmLimits {
+    static constexpr uint32_t functions = 512;
+    static constexpr uint32_t functionWords = 250000;
+    static constexpr uint32_t functionConstants = 10000;
+    static constexpr uint32_t literalBytes = 100000;
+    static constexpr uint32_t words = 500000;
+    static constexpr uint32_t constants = 100000;
+    static constexpr uint32_t stringBytes = 4 * 1024 * 1024;
+    static constexpr uint32_t packageBytes = 8 * 1024 * 1024;
+};
+
 enum class Op : uint8_t {
     MOVE = 0,
     LOADK = 1,

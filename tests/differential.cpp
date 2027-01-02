@@ -340,6 +340,12 @@ void rejection() {
         // Single accidental digit change in the first emitted data array.
         const size_t start = src.find("={", src.find("end)()\n"));
         if (start == std::string::npos) throw std::runtime_error("missing fixture array");
+        auto badByte = src;
+        badByte.replace(start + 2, src.find(',', start) - start - 2, "256");
+        reject(badByte);
+        auto badLength = src;
+        badLength.insert(start + 2, "0,");
+        reject(badLength);
         char& digit = src.at(start + 2);
         digit = digit == '1' ? '2' : '1';
         reject(src);
@@ -358,6 +364,42 @@ void rejection() {
         auto self = original.protos;
         self[0].childProtos.push_back(0);
         reject(build(Translator(seed).encodeCustom(self, 0)));
+
+        // Well-formed transport, invalid program. Use the production
+        // encoder to ensure these reach structural validation.
+        const auto& leaf = original.protos.front();
+        auto parent = leaf;
+        parent.childProtos = {0};
+        auto duplicate = leaf;
+        duplicate.childProtos = {0, 0};
+        auto shared = leaf;
+        shared.childProtos = {0, 1};
+        auto program = [&](std::vector<FlyProto> protos, uint32_t root) {
+            return build(Translator(seed).encodeCustom(protos, root));
+        };
+        reject(program({leaf, parent}, 0));          // non-root entry
+        reject(program({leaf, leaf}, 1));            // disconnected child
+        reject(program({leaf, leaf, duplicate}, 2)); // duplicate slot and orphan
+        reject(program({leaf, parent, shared}, 2));  // two parents
+
+        // Damage an unused slot in the final 64-entry opcode metadata block.
+        // A valid-program run never dispatches through that slot.
+        auto damaged = build(original.encoded);
+        auto endOfArrays = damaged.find("local function invalidPackage");
+        auto last = damaged.rfind("={", endOfArrays);
+        auto end = damaged.find('}', last);
+        if (last == std::string::npos || end == std::string::npos ||
+            std::count(damaged.begin() + last, damaged.begin() + end, ',') != 63)
+            throw std::runtime_error("missing opcode metadata fixture");
+        auto slot = damaged.rfind(',', end) + 1;
+        auto badSlot = damaged;
+        badSlot.replace(slot, end - slot, "false");
+        reject(badSlot);
+        auto wrongSlot = damaged;
+        wrongSlot.replace(slot, end - slot, "0");
+        reject(wrongSlot);
+        damaged.erase(slot - 1, end - slot + 1);
+        reject(damaged);
     }
     std::cout << count << " damaged fixtures rejected\n";
 }
